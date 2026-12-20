@@ -3,7 +3,9 @@
 produce int8-quantized variants, verifying output parity against TensorFlow
 along the way.
 
-Runs OFFLINE in a throwaway container - NOT part of the app runtime. The dev
+Runs OFFLINE in a throwaway container - NOT part of the app runtime.
+Normally run through `make build-models` (scripts/build_models.sh), which
+fetches the source graphs and builds every hosted model file. The dev
 image's TF/numpy are too new for tf2onnx, so use the TF 2.15 image (frozen
 TF1 GraphDefs are version-independent):
 
@@ -33,13 +35,15 @@ from pathlib import Path
 import numpy as np
 
 MODEL_DIR = Path('/data/models')
-TEST_IMAGES = [
+# Parity-check images. The bench set (tests/photos/bench/) is not committed, so
+# use whichever of these exist; snow.jpg and tree.jpg are always in the repo.
+TEST_IMAGES = [p for p in [
     '/tests/photos/snow.jpg',
     '/tests/photos/tree.jpg',
     '/tests/photos/bench/picsum_237_dog_4000.jpg',
     '/tests/photos/bench/picsum_1080_2800.jpg',
     '/tests/photos/bench/faces_collage_7_4000.jpg',
-]
+] if Path(p).exists()]
 MAX_EDGE = 1024  # Matches CLASSIFIER_MAX_INFERENCE_SIZE default at runtime
 
 OBJECT_PB = MODEL_DIR / 'object' / 'ssd_mobilenet_v2_oid_v4_2018_12_12_frozen_inference_graph.pb'
@@ -160,7 +164,7 @@ def do_object():
         print(f'  int8 {Path(image_path).name}: {"OK" if ok else "MISMATCH"} - {detail}',
               flush=True)
 
-    image = load_image(TEST_IMAGES[2])
+    image = load_image(TEST_IMAGES[-1])  # benchmark on the largest image available
     feed = {input_name: np.expand_dims(image, 0)}
     results['bench_seconds'] = {'fp32': round(bench(session, feed), 3),
                                 'int8': round(bench(int8_session, feed), 3)}
@@ -629,7 +633,7 @@ def do_object_backbone(inspect=False):
     results['parity_pass'] = all_ok
 
     # bench + sizes
-    image = load_image(TEST_IMAGES[2])
+    image = load_image(TEST_IMAGES[-1])  # benchmark on the largest image available
     feed = {bb_in: np.expand_dims(image, 0)}
     results['backbone_bench_seconds'] = round(bench(backbone, feed), 4)
     results['sizes_bytes'] = {

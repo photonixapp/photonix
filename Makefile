@@ -26,6 +26,11 @@ build-prd:
 build-ml:
 	DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.ml -t photonix-ml .
 
+# Rebuild the hosted ML model files (ONNX conversions, CLIP quantisation, location data)
+# from pinned sources into data/models-build/. See scripts/build_models.sh.
+build-models:
+	scripts/build_models.sh
+
 restart:
 	$(DOCKER_COMPOSE_DEV) restart photonix
 

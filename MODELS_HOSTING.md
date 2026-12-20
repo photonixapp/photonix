@@ -1,5 +1,12 @@
 # Model files to host for the `ml-improvement` branch
 
+**To rebuild every file below from pinned sources:** `make build-models` (runs
+`scripts/build_models.sh`; output in `data/models-build/`, with `.xz` files to
+upload and a `models.json.snippet` carrying their sha256s). Rebuilt ONNX files
+can differ byte-for-byte from the hashes recorded below when tool versions
+differ; models.json must always carry the hashes of the files actually
+uploaded.
+
 Weights are NOT committed to git. The files below need uploading to the
 models server (photonix.org / epixstudios filer mirrors) and adding to
 `models.json` before this branch ships. Everything was generated or fetched
