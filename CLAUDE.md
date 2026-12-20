@@ -9,6 +9,10 @@
 **Dev-env notes:** several Claude sessions share this working tree — stage only your own files and don't switch branches in it (use a git worktree). The running compose project is `docker` (e2e helpers need `COMPOSE_PROJECT_NAME=docker`). Verify UI changes in an isolated Playwright instance, not the shared playwright-mcp browser.
 
 
+## Public docs
+
+User and developer docs live in a separate repo, `~/projects/photonix-website` (`docs/*.md`, mkdocs, served at photonix.org/docs; homepage copy in `templates/index.html`). This repo's README only covers running from source and a few operator notes. When a change alters something a user or operator sees (a new image or container, an environment variable, memory or hardware needs, the install or upgrade steps, a classifier or model, a headline feature), file a docs ticket in `photonixapp/photonix-website` from the same session, naming the pages to change, and link it from the PR. Don't edit the website repo from a photonix session unless asked; it has its own branches and `CLAUDE.md`.
+
 ## Development Setup
 
 - **Build**: `make build` (Docker Compose dev)
