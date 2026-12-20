@@ -1,0 +1,37 @@
+# Configuration for the ticket and plan skills (Epix skills library: skill://epix/tracker, project-config.md)
+
+tracker:
+  type: github
+  repo: photonixapp/photonix
+  board_owner: photonixapp
+  board_title: "Kanban"
+
+forge:
+  type: github
+  repo: photonixapp/photonix
+  reviewer: damianmoore
+  base_branch: master
+
+statuses:                           # the Kanban board has five columns
+  draft: Backlog
+  parked: Backlog
+  ready: Ready
+  in_progress: "In progress"
+  in_review: "In review"
+  merged: Done
+  released: Done
+
+conventions:
+  lint_command: "cd ui && npx eslint <files>"   # UI only; the Python code has no linter configured
+  iterate_command: "docker compose -f docker/docker-compose.dev.yml run -e PYTHONDONTWRITEBYTECODE=1 --rm photonix python test.py <path>"
+  test_command: "make test && (cd ui && npx tsc --noEmit)"
+  test_notes: "Backend tests need the dev stack running (make start). Playwright e2e (make e2e) needs the dev stack too and is run per milestone where the plan says so. Several Claude sessions share this working tree: stage only your own files."
+
+agents:
+  implement_model: sonnet
+
+plans:
+  examples: "docs/plans/demo-memory.md"
+
+deploy:
+  released_by: founder
