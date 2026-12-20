@@ -485,7 +485,7 @@ def test_single_processor_expands_and_completes_in_priority_order(single_process
     # Expanded by the processor itself (no separate scheduler) and run in
     # CLASSIFIER_PRIORITIES order
     assert [name for name, _ in single_processor.calls] == [
-        'color', 'location', 'face', 'style', 'object', 'event', 'event']
+        'color', 'location', 'face', 'style', 'object', 'event', 'event', 'clip']
     parent.refresh_from_db()
     assert parent.status == 'C'
     assert set(parent.children.values_list('status', flat=True)) == {'C'}
