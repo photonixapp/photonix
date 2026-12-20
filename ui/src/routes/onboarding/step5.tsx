@@ -45,6 +45,18 @@ const CLASSIFIERS = [
     label: 'Face Detection',
     description: 'Detect and group photos by faces for people-based browsing',
   },
+  {
+    key: 'classificationEventEnabled' as const,
+    label: 'Event Tagging',
+    description:
+      'Tag photos taken on holidays like Christmas or Halloween based on the date taken',
+  },
+  {
+    key: 'classificationClipEnabled' as const,
+    label: 'Semantic Search (CLIP)',
+    description:
+      'Search photos by describing them in natural language. Downloads a ~340 MB model.',
+  },
 ]
 
 function Step5ImageAnalysis() {
@@ -65,6 +77,8 @@ function Step5ImageAnalysis() {
       classificationObjectEnabled: formData.classificationObjectEnabled ?? true,
       classificationLocationEnabled: formData.classificationLocationEnabled ?? true,
       classificationFaceEnabled: formData.classificationFaceEnabled ?? true,
+      classificationEventEnabled: formData.classificationEventEnabled ?? true,
+      classificationClipEnabled: formData.classificationClipEnabled ?? true,
     },
     onSubmit: async ({ value }) => {
       try {

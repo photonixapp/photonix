@@ -31,6 +31,8 @@ export interface OnboardingFormData {
   classificationObjectEnabled: boolean
   classificationLocationEnabled: boolean
   classificationFaceEnabled: boolean
+  classificationEventEnabled: boolean
+  classificationClipEnabled: boolean
 }
 
 export interface OnboardingIds {

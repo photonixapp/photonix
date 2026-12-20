@@ -8,6 +8,8 @@ export interface LibrarySettingData {
   classificationFaceEnabled: boolean
   classificationStyleEnabled: boolean
   classificationObjectEnabled: boolean
+  classificationEventEnabled: boolean
+  classificationClipEnabled: boolean
 }
 
 export interface LibrarySettingResponse {
@@ -33,6 +35,8 @@ export const GET_LIBRARY_SETTING: TypedDocumentNode<
         classificationFaceEnabled
         classificationStyleEnabled
         classificationObjectEnabled
+        classificationEventEnabled
+        classificationClipEnabled
       }
       sourceFolder
       watchPhotos
@@ -59,6 +63,8 @@ export interface UpdateLibraryInput {
   classificationStyleEnabled?: boolean
   classificationObjectEnabled?: boolean
   classificationFaceEnabled?: boolean
+  classificationEventEnabled?: boolean
+  classificationClipEnabled?: boolean
 }
 
 export const UPDATE_LIBRARY: TypedDocumentNode<
@@ -76,6 +82,8 @@ export const UPDATE_LIBRARY: TypedDocumentNode<
           classificationFaceEnabled
           classificationStyleEnabled
           classificationObjectEnabled
+          classificationEventEnabled
+          classificationClipEnabled
         }
         sourceFolder
         watchPhotos
@@ -335,6 +343,32 @@ export const UPDATE_OBJECT_ENABLED: TypedDocumentNode<
       input: { classificationObjectEnabled: $value, libraryId: $libraryId }
     ) {
       classificationObjectEnabled
+    }
+  }
+`
+
+export const UPDATE_EVENT_ENABLED: TypedDocumentNode<
+  { updateEventEnabled: { classificationEventEnabled: boolean } },
+  { value: boolean; libraryId: string }
+> = gql`
+  mutation UpdateEventEnabled($value: Boolean!, $libraryId: ID) {
+    updateEventEnabled(
+      input: { classificationEventEnabled: $value, libraryId: $libraryId }
+    ) {
+      classificationEventEnabled
+    }
+  }
+`
+
+export const UPDATE_CLIP_ENABLED: TypedDocumentNode<
+  { updateClipEnabled: { classificationClipEnabled: boolean } },
+  { value: boolean; libraryId: string }
+> = gql`
+  mutation UpdateClipEnabled($value: Boolean!, $libraryId: ID) {
+    updateClipEnabled(
+      input: { classificationClipEnabled: $value, libraryId: $libraryId }
+    ) {
+      classificationClipEnabled
     }
   }
 `

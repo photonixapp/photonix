@@ -180,7 +180,7 @@ def test_should_exit_when_idle_waits_for_unload_in_progress(manager, monkeypatch
         in_cleanup.set()
         release.wait(timeout=10)
 
-    monkeypatch.setattr(manager, '_tensorflow_cleanup', blocking_cleanup)
+    monkeypatch.setattr(manager, '_close_model_session', blocking_cleanup)
     thread = threading.Thread(target=manager.unload_model, args=('color',))
     thread.start()
     try:

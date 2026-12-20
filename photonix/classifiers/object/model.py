@@ -1,110 +1,250 @@
 import os
+import re
 import sys
 
 import numpy as np
 from PIL import Image, ImageOps as PILImageOps
 
-from photonix.classifiers.base_model import BaseModel, ensure_tensorflow as _ensure_tensorflow
-
-# Lazy-loaded modules (heavy imports)
-label_map_util = None
+from photonix.classifiers.base_model import BaseModel, create_ort_session
+from photonix.classifiers.image_utils import downscale_for_inference
 
 
-def _ensure_label_map_util():
-    """Lazy load label_map_util on first use (imports TensorFlow)."""
-    global label_map_util
-    if label_map_util is None:
-        from photonix.classifiers.object.utils import label_map_util as _label_map_util
-        label_map_util = _label_map_util
-    return label_map_util
-
-
-GRAPH_FILE = os.path.join('object', 'ssd_mobilenet_v2_oid_v4_2018_12_12_frozen_inference_graph.pb')
+GRAPH_FILE = os.path.join('object', 'object_backbone.onnx')
+ANCHORS_FILE = os.path.join('object', 'object_anchors.npy')
 LABEL_FILE = os.path.join('object', 'oid_v4_label_map.pbtxt')
+
+# TF Object-Detection-API postprocessor parameters, read out of the frozen SSD
+# MobileNet v2 OID v4 graph during conversion (see
+# scripts/convert_models_to_onnx.py::do_object_backbone). The full object.onnx
+# embedded the batch-multiclass-NMS postprocessor as ONNX Loop/If subgraphs,
+# whose ORT initialisation cost ~60s and wrecked the lazy-load/idle-unload
+# lifecycle. object_backbone.onnx stops at the raw pre-NMS tensors and we
+# reproduce decode + NMS here in vectorised numpy (session init drops to <5s
+# with byte-identical detections).
+#
+#   - faster_rcnn_box_coder scale factors [ty, tx, th, tw]
+#   - class scores via sigmoid(logits / logit_scale); background at index 0
+#   - BatchMultiClassNonMaxSuppression: IoU 0.6, score threshold 0.3, up to
+#     100 detections per class and 100 total, sorted by score descending
+BOX_CODER_SCALES = np.array([10.0, 10.0, 5.0, 5.0], dtype=np.float32)
+LOGIT_SCALE = 1.0
+NMS_IOU_THRESHOLD = 0.6
+NMS_SCORE_THRESHOLD = 0.3
+NMS_MAX_PER_CLASS = 100
+NMS_MAX_TOTAL = 100
+
+
+def _sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def decode_boxes(box_encodings, anchors, scales=BOX_CODER_SCALES):
+    """Decode faster_rcnn_box_coder encodings against corner-format anchors.
+
+    ``box_encodings`` is ``[N, 4]`` as ``(ty, tx, th, tw)`` and ``anchors`` is
+    ``[N, 4]`` as ``(ymin, xmin, ymax, xmax)``. Returns ``[N, 4]`` boxes as
+    ``(ymin, xmin, ymax, xmax)``. Fully vectorised - no per-anchor loop.
+    """
+    ymin_a, xmin_a, ymax_a, xmax_a = (anchors[:, 0], anchors[:, 1],
+                                      anchors[:, 2], anchors[:, 3])
+    ha = ymax_a - ymin_a
+    wa = xmax_a - xmin_a
+    ycenter_a = ymin_a + 0.5 * ha
+    xcenter_a = xmin_a + 0.5 * wa
+
+    ty = box_encodings[:, 0] / scales[0]
+    tx = box_encodings[:, 1] / scales[1]
+    th = box_encodings[:, 2] / scales[2]
+    tw = box_encodings[:, 3] / scales[3]
+
+    w = np.exp(tw) * wa
+    h = np.exp(th) * ha
+    ycenter = ty * ha + ycenter_a
+    xcenter = tx * wa + xcenter_a
+
+    ymin = ycenter - 0.5 * h
+    xmin = xcenter - 0.5 * w
+    ymax = ycenter + 0.5 * h
+    xmax = xcenter + 0.5 * w
+    return np.stack([ymin, xmin, ymax, xmax], axis=1)
+
+
+def _nms_single_class(boxes, scores, iou_threshold, max_output):
+    """Greedy IoU NMS matching tf.image.non_max_suppression (a box is
+    suppressed when its IoU with an already-kept, higher-scoring box exceeds
+    ``iou_threshold``). ``boxes`` is ``[M, 4]`` as ``(y1, x1, y2, x2)``.
+    Returns indices into the input arrays."""
+    order = scores.argsort()[::-1]
+    y1, x1, y2, x2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, y2 - y1) * np.maximum(0.0, x2 - x1)
+    keep = []
+    while order.size > 0 and len(keep) < max_output:
+        i = order[0]
+        keep.append(i)
+        rest = order[1:]
+        if rest.size == 0:
+            break
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        inter = np.maximum(0.0, yy2 - yy1) * np.maximum(0.0, xx2 - xx1)
+        union = areas[i] + areas[rest] - inter
+        iou = np.where(union > 0, inter / np.maximum(union, 1e-12), 0.0)
+        order = rest[iou <= iou_threshold]
+    return keep
+
+
+def multiclass_postprocess(box_encodings, class_logits, anchors):
+    """Reproduce the TF OD API BatchMultiClassNonMaxSuppression postprocessor.
+
+    ``box_encodings`` is ``[N, 4]`` and ``class_logits`` is ``[N, C + 1]`` with
+    background at column 0. Returns ``(boxes[K, 4], scores[K], classes[K])``
+    sorted by score descending, ``K <= NMS_MAX_TOTAL``. Class ids are the
+    1-indexed label-map ids (background removed).
+    """
+    scores = _sigmoid(class_logits / LOGIT_SCALE)[:, 1:]  # drop background
+    boxes = decode_boxes(box_encodings, anchors)
+
+    # Clip boxes to the normalised image window before NMS (TF clip_to_window).
+    boxes = np.stack([
+        np.clip(boxes[:, 0], 0.0, 1.0),
+        np.clip(boxes[:, 1], 0.0, 1.0),
+        np.clip(boxes[:, 2], 0.0, 1.0),
+        np.clip(boxes[:, 3], 0.0, 1.0),
+    ], axis=1)
+
+    all_boxes, all_scores, all_classes = [], [], []
+    # Only classes with a candidate above the score threshold can contribute.
+    for c in np.where(scores.max(axis=0) > NMS_SCORE_THRESHOLD)[0]:
+        cand = np.where(scores[:, c] > NMS_SCORE_THRESHOLD)[0]
+        if cand.size == 0:
+            continue
+        keep_local = _nms_single_class(boxes[cand], scores[cand, c],
+                                       NMS_IOU_THRESHOLD, NMS_MAX_PER_CLASS)
+        kept = cand[keep_local]
+        all_boxes.append(boxes[kept])
+        all_scores.append(scores[kept, c])
+        all_classes.append(np.full(len(kept), c + 1, dtype=np.int64))
+
+    if not all_boxes:
+        return (np.zeros((0, 4), np.float32), np.zeros((0,), np.float32),
+                np.zeros((0,), np.int64))
+
+    boxes_out = np.concatenate(all_boxes, axis=0)
+    scores_out = np.concatenate(all_scores, axis=0)
+    classes_out = np.concatenate(all_classes, axis=0)
+    order = scores_out.argsort()[::-1][:NMS_MAX_TOTAL]
+    return boxes_out[order], scores_out[order], classes_out[order]
+
+
+def parse_label_map(label_file):
+    """Parse a TF object-detection label map into a category index.
+
+    The label map is a flat sequence of blocks:
+        item {
+          name: "/m/011k07"
+          id: 1
+          display_name: "Tortoise"
+        }
+    This produces the same structure the old protobuf-based label_map_util
+    returned: {id: {'id': id, 'name': display_name}}, preferring display_name
+    and falling back to name, keeping the first item seen for any given id.
+    """
+    with open(label_file) as f:
+        text = f.read()
+
+    category_index = {}
+    for block in re.findall(r'item\s*\{([^}]*)\}', text):
+        id_match = re.search(r'\bid:\s*(\d+)', block)
+        name_match = re.search(r'display_name:\s*"([^"]*)"', block)
+        if not name_match:
+            name_match = re.search(r'\bname:\s*"([^"]*)"', block)
+        if id_match and name_match:
+            item_id = int(id_match.group(1))
+            if item_id > 0 and item_id not in category_index:
+                category_index[item_id] = {'id': item_id, 'name': name_match.group(1)}
+    return category_index
 
 
 class ObjectModel(BaseModel):
     name = 'object'
-    version = 20190407
-    approx_ram_mb = 2000
+    version = 20260719
+    approx_ram_mb = 800
 
-    def __init__(self, model_dir=None, graph_file=GRAPH_FILE, label_file=LABEL_FILE, lock_name=None):
+    def __init__(self, model_dir=None, graph_file=GRAPH_FILE, label_file=LABEL_FILE,
+                 anchors_file=ANCHORS_FILE, lock_name=None):
         super().__init__(model_dir=model_dir)
 
         self._graph_file = os.path.join(self.model_dir, graph_file)
+        self._anchors_file = os.path.join(self.model_dir, anchors_file)
         self._label_file = os.path.join(self.model_dir, label_file)
         self._lock_name = lock_name
-        self.graph = None
         self.labels = None
+        self.anchors = None
+        self.session = None
+        self.input_name = None
+        self.output_names = None
 
         # Download model files eagerly (cheap), but don't load into memory yet
         self.ensure_downloaded(lock_name=lock_name)
 
     def load(self):
-        self.graph = self.load_graph(self._graph_file)
-        self.labels = self.load_labels(self._label_file)
-
-    def load_graph(self, graph_file):
-        tf = _ensure_tensorflow()
+        # Reuse a single ONNX Runtime session across photos (and across
+        # re-instantiated models in this process) instead of building one per
+        # prediction.
+        session_key = f'{self.graph_cache_key}:session'
         with self.load_lock():
-            if self.graph_cache_key in self.graph_cache:
-                return self.graph_cache[self.graph_cache_key]
+            if session_key in self.graph_cache:
+                self.session = self.graph_cache[session_key]
+            else:
+                self.session = create_ort_session(self._graph_file)
+                self.graph_cache[session_key] = self.session
 
-            graph = tf.Graph()
-            graph_def = tf.compat.v1.GraphDef()
+        self.labels = self.load_labels(self._label_file)
+        self.anchors = np.load(self._anchors_file).astype(np.float32)
 
-            with graph.as_default():
-                od_graph_def = tf.compat.v1.GraphDef()
-                with tf.io.gfile.GFile(graph_file, 'rb') as fid:
-                    serialized_graph = fid.read()
-                    od_graph_def.ParseFromString(serialized_graph)
-                    tf.import_graph_def(od_graph_def, name='')
-
-            self.graph_cache[self.graph_cache_key] = graph
-            return graph
+        # The backbone ONNX exposes the raw pre-NMS tensors ('concat:0' class
+        # logits [1, N, C+1] and 'Squeeze:0' box encodings [1, N, 4]). Map
+        # inputs/outputs by name rather than position.
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_names = [output.name for output in self.session.get_outputs()]
 
     def load_labels(self, label_file):
-        lmu = _ensure_label_map_util()
-        label_map = lmu.load_labelmap(label_file)
-        categories = lmu.convert_label_map_to_categories(label_map, max_num_classes=1000, use_display_name=True)
-        return lmu.create_category_index(categories)
+        return parse_label_map(label_file)
 
     def load_image_into_numpy_array(self, image):
-        (im_width, im_height) = image.size
-        return np.array(image.getdata()).reshape((im_height, im_width, 3)).astype(np.uint8)
+        return np.asarray(image, dtype=np.uint8)
 
     def run_inference_for_single_image(self, image):
-        tf = _ensure_tensorflow()
-        with self.graph.as_default():
-            with tf.compat.v1.Session() as sess:
-                # Get handles to input and output tensors
-                ops = tf.compat.v1.get_default_graph().get_operations()
-                all_tensor_names = {output.name for op in ops for output in op.outputs}
-                tensor_dict = {}
-                for key in [
-                    'num_detections', 'detection_boxes', 'detection_scores',
-                    'detection_classes', 'detection_masks'
-                ]:
-                    tensor_name = key + ':0'
-                    if tensor_name in all_tensor_names:
-                        tensor_dict[key] = tf.compat.v1.get_default_graph().get_tensor_by_name(tensor_name)
-                if 'detection_masks' in tensor_dict:
-                    # The following processing is only for single image
-                    detection_boxes = tf.squeeze(tensor_dict['detection_boxes'], [0])
-                    # Reframe is required to translate mask from box coordinates to image coordinates and fit the image size.
-                    real_num_detection = tf.cast(tensor_dict['num_detections'][0], tf.int32)
-                    detection_boxes = tf.slice(detection_boxes, [0, 0], [real_num_detection, -1])
-                image_tensor = tf.compat.v1.get_default_graph().get_tensor_by_name('image_tensor:0')
+        # The backbone expects a batch: [1, height, width, 3] uint8 and returns
+        # the raw pre-NMS class logits and box encodings.
+        outputs = self.session.run(self.output_names,
+                                   {self.input_name: np.expand_dims(image, 0)})
 
-                # Run inference
-                output_dict = sess.run(tensor_dict, feed_dict={image_tensor: np.expand_dims(image, 0)})
+        # Identify the two outputs by their trailing dimension (4 == box
+        # encodings, otherwise the per-class logits) so we don't depend on the
+        # order onnxruntime lists them in.
+        class_logits = box_encodings = None
+        for value in outputs:
+            array = value[0]
+            if array.shape[-1] == 4:
+                box_encodings = array
+            else:
+                class_logits = array
 
-                # all outputs are float32 numpy arrays, so convert types as appropriate
-                output_dict['num_detections'] = int(output_dict['num_detections'][0])
-                output_dict['detection_classes'] = output_dict['detection_classes'][0].astype(np.uint16)
-                output_dict['detection_boxes'] = output_dict['detection_boxes'][0]
-                output_dict['detection_scores'] = output_dict['detection_scores'][0]
-        return output_dict
+        boxes, scores, classes = multiclass_postprocess(
+            box_encodings, class_logits, self.anchors)
+
+        # Keep the exact output_dict shape the old full-graph model produced so
+        # format_output and callers are unchanged: detections are already sorted
+        # by score descending.
+        return {
+            'num_detections': int(len(scores)),
+            'detection_boxes': boxes,
+            'detection_scores': scores,
+            'detection_classes': classes.astype(np.uint16),
+        }
 
     def format_output(self, output_dict, min_score):
         results = []
@@ -143,6 +283,10 @@ class ObjectModel(BaseModel):
         else:
             # Fallback: just apply EXIF orientation correction
             image = PILImageOps.exif_transpose(image)
+
+        # Cap inference resolution. Detection outputs are relative (0-1), so
+        # the discarded scale factor doesn't affect anything downstream.
+        image, _ = downscale_for_inference(image)
 
         # the array based representation of the image will be used later in order to prepare the
         # result image with boxes and labels on it.

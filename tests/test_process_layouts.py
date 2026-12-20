@@ -9,7 +9,8 @@ DEFAULT_PROGRAMS = {
     'classification_color_processor', 'classification_location_processor',
     'classification_face_detection_processor', 'classification_style_processor',
     'classification_object_processor', 'classification_event_processor',
-    'rescan_photos_periodically',
+    'rescan_photos_periodically', 'classification_clip_processor',
+    'retrain_clip_similarity_index', 'housekeeping_periodically',
 }
 
 
@@ -46,15 +47,15 @@ def programs_local(path):
 
 
 def test_include_paths_exist():
-    for conf in ('supervisord.conf', 'supervisord-core.conf'):
+    for conf in ('supervisord.conf', 'supervisord-core.conf', 'supervisord-ml.conf'):
         for inc in includes(parse(SYSTEM / conf)):
             assert Path(local(inc)).is_file(), inc
 
 
-def test_default_layout_has_the_sixteen_programs():
+def test_default_layout_has_the_nineteen_programs():
     progs = programs_local(SYSTEM / 'supervisord.conf')
     assert set(progs) == DEFAULT_PROGRAMS
-    assert len(progs) == 16
+    assert len(progs) == 19
 
 
 def test_core_layout_has_no_classification_programs():
@@ -63,6 +64,7 @@ def test_core_layout_has_no_classification_programs():
     for name, command in progs.items():
         assert 'classification' not in command, name
         assert 'retrain_face' not in command, name
+        assert 'retrain_clip' not in command, name
         assert 'classification' not in name, name
     assert {'nginx', 'app_server', 'vite'} <= set(progs)
 
@@ -91,8 +93,10 @@ def test_lowmem_layout_has_one_classification_program():
     assert classification == ['classification_processor']
     assert 'classification_processor' in progs['classification_processor']
     assert 'retrain_face_similarity_index' in progs
+    assert 'retrain_clip_similarity_index' in progs
     assert set(core) <= set(progs)
-    assert set(progs) == set(core) | {'classification_processor', 'retrain_face_similarity_index'}
+    assert set(progs) == set(core) | {
+        'classification_processor', 'retrain_face_similarity_index', 'retrain_clip_similarity_index'}
     # shared programs keep the command they have in the default layout
     for name in set(progs) & set(default):
         assert progs[name] == default[name]
@@ -120,8 +124,9 @@ def test_run_sh_resets_redis_locks_once_unless_classification_disabled():
     # One call, guarded so it runs for the default and low-memory layouts
     # but not with CLASSIFICATION_DISABLED=1, before any layout starts
     assert text.count(reset) == 1
-    guard = text.index('if [ "${CLASSIFICATION_DISABLED}" != "1" ]; then')
-    assert guard < text.index(reset) < text.index('fi', guard)
+    guard = text.index('if [ "${CLASSIFICATION_DISABLED}" = "1" ]; then')
+    skip = text.index('else', guard)
+    assert guard < skip < text.index(reset) < text.index('fi', guard)
     assert text.index(reset) < text.index('exec supervisord')
 
 
@@ -136,3 +141,10 @@ def test_worker_count_env(monkeypatch):
     for bad in ('0', '-1', 'abc', ''):
         monkeypatch.setenv('THUMBNAIL_WORKERS', bad)
         assert worker_count('THUMBNAIL_WORKERS', 2) >= 1
+
+
+def test_ml_layout_is_default_minus_core():
+    default = programs_local(SYSTEM / 'supervisord.conf')
+    core = programs_local(SYSTEM / 'supervisord-core.conf')
+    ml = programs_local(SYSTEM / 'supervisord-ml.conf')
+    assert set(ml) == set(default) - set(core)

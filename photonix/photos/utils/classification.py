@@ -20,6 +20,7 @@ CLASSIFIER_PRIORITIES = {
     'style': 70,
     'object': 60,
     'event': 50,
+    'clip': 40,
 }
 
 # List of classifiers for iteration (order doesn't matter for execution)
@@ -43,7 +44,8 @@ def generate_classifier_tasks_for_photo(photo_id, task):
         for classifier, priority in CLASSIFIER_PRIORITIES.items():
             # Don't create tasks that no processor will pick up - they would
             # stay Pending forever and block this parent task's completion.
-            # Classifiers without a library toggle (event) are always enabled.
+            # Every classifier has a per-library toggle; the getattr default
+            # keeps any future toggle-less classifier enabled.
             if not getattr(library, f'classification_{classifier}_enabled', True):
                 continue
             Task(

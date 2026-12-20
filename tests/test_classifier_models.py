@@ -231,6 +231,28 @@ def test_object_predict():
     assert '{0:.3f}'.format(result[2]['significance']) == '0.025'
 
 
+def test_object_backbone_session_init_fast():
+    # The object model moved off the full ONNX graph - whose embedded
+    # control-flow NMS postprocessor took ORT ~60s to initialise, stalling the
+    # lazy-load/idle-unload lifecycle - onto a backbone-only graph plus a numpy
+    # postprocessor. Guard against a regression that reintroduces a
+    # control-flow-heavy graph: building the ORT session alone must be quick.
+    # The bound is deliberately generous to avoid CI flake.
+    import time
+
+    from photonix.classifiers.base_model import create_ort_session
+    from photonix.classifiers.object.model import ObjectModel
+
+    model = ObjectModel()  # ensures the backbone file is downloaded/present
+
+    start = time.monotonic()
+    session = create_ort_session(model._graph_file)
+    elapsed = time.monotonic() - start
+
+    assert session is not None
+    assert elapsed < 10.0, f'ORT session init took {elapsed:.1f}s'
+
+
 def test_style_predict():
     from photonix.classifiers.style.model import StyleModel
 
@@ -240,9 +262,16 @@ def test_style_predict():
 
     assert len(result) == 1
     assert result[0][0] == 'serene'
-    assert '{0:.3f}'.format(result[0][1]) == '0.962'
+    # ONNX Runtime + PIL preprocessing (was 0.962 under TF); the parity report
+    # confirmed the top-1 label is preserved with a max score drift <= 0.005.
+    assert '{0:.3f}'.format(result[0][1]) == '0.957'
 
-    # Check that there is no error when running with non-RGB image
+    # Unreadable/corrupt files must still return None so run_on_photo keeps any
+    # existing tags (the has_results contract). The migration swapped the TF
+    # eager decoder for PIL, which decodes many formats TF could not (e.g. CMYK
+    # TIFFs) - but this particular fixture is a deflate-compressed TIFF whose
+    # pixel mode Pillow cannot parse, so the decode still fails cleanly and
+    # predict() returns None via its try/except, exactly as before.
     cmyk = str(Path(__file__).parent / 'photos' / 'cmyk.tif')
     result = model.predict(cmyk)
     assert result == None
@@ -258,8 +287,8 @@ def test_face_graph_cache_keys_match_unload_pattern():
     model = FaceModel()
     model._ensure_loaded()
 
-    assert f'{model.graph_cache_key}:mtcnn' in model.graph_cache
-    assert f'{model.graph_cache_key}:facenet' in model.graph_cache
+    assert f'{model.graph_cache_key}:det' in model.graph_cache
+    assert f'{model.graph_cache_key}:rec' in model.graph_cache
     face_keys = [k for k in model.graph_cache if k.startswith('face:')]
     assert len(face_keys) == 2
 
@@ -272,7 +301,7 @@ def test_face_similarity_index_trained_per_library(db):
     # trained on that library's faces
     import json
 
-    from photonix.classifiers.face.model import FaceModel
+    from photonix.classifiers.face.model import FaceModel, EMBEDDING_SIZE
     from .factories import LibraryFactory, PhotoFactory, PhotoTagFactory, TagFactory
 
     embeddings = {}
@@ -282,10 +311,10 @@ def test_face_similarity_index_trained_per_library(db):
         libraries[key] = library
         photo = PhotoFactory(library=library)
         tag = TagFactory(library=library, name=f'Person {key}', type='F')
-        embedding = [float(ord(key))] * 128
+        embedding = [float(ord(key))] * EMBEDDING_SIZE
         embeddings[key] = embedding
         PhotoTagFactory(photo=photo, tag=tag, source='C', confidence=1.0,
-                        extra_data=json.dumps({'facenet_embedding': embedding}))
+                        extra_data=json.dumps({'face_embedding': embedding}))
 
     model = FaceModel.__new__(FaceModel)  # Skip model download in __init__
     model.library_id = str(libraries['a'].id)
@@ -301,68 +330,247 @@ def test_face_similarity_index_trained_per_library(db):
     assert len(tag_ids) == 1
 
 
-def test_face_predict():
+def test_downscale_for_inference():
+    from photonix.classifiers.image_utils import downscale_for_inference
+
+    # A large image is capped so its longest edge is exactly max_edge, and the
+    # returned scale is orig_longest / new_longest
+    large = Image.new('RGB', (4000, 2000))
+    result, scale = downscale_for_inference(large, max_edge=1000)
+    assert result.size == (1000, 500)
+    assert max(result.size) == 1000
+    assert abs(scale - 4.0) < 0.001
+
+    # A small image (already within the cap) is returned untouched, scale 1.0
+    small = Image.new('RGB', (800, 600))
+    result, scale = downscale_for_inference(small, max_edge=1024)
+    assert result is small
+    assert result.size == (800, 600)
+    assert scale == 1.0
+
+    # max_edge of 0 disables capping entirely
+    result, scale = downscale_for_inference(large, max_edge=0)
+    assert result is large
+    assert result.size == (4000, 2000)
+    assert scale == 1.0
+
+
+def test_object_session_reused():
+    # The TF session must be created once and reused across predictions, not
+    # rebuilt per photo
+    from photonix.classifiers.object.model import ObjectModel
+
+    model = ObjectModel()
+    snow = str(Path(__file__).parent / 'photos' / 'snow.jpg')
+
+    result1 = model.predict(snow)
+    session1 = model.session
+    result2 = model.predict(snow)
+    session2 = model.session
+
+    assert session1 is not None
+    assert session1 is session2
+    assert [r['label'] for r in result1] == [r['label'] for r in result2]
+    assert [round(r['score'], 6) for r in result1] == [round(r['score'], 6) for r in result2]
+
+
+def test_style_session_reused():
+    from photonix.classifiers.style.model import StyleModel
+
+    model = StyleModel()
+    snow = str(Path(__file__).parent / 'photos' / 'snow.jpg')
+
+    result1 = model.predict(snow)
+    session1 = model.session
+    result2 = model.predict(snow)
+    session2 = model.session
+
+    assert session1 is not None
+    assert session1 is session2
+    assert result1 == result2
+
+
+def test_unload_model_closes_session_and_clears_cache():
+    # Unloading must drop every graph_cache entry for the classifier (including
+    # the reused ':session' key) and mark the model unloaded. The object model
+    # now runs on ONNX Runtime, whose InferenceSession has no close() - it is
+    # freed by the deletion + gc.collect() unload_model performs.
+    import time
+
+    from photonix.classifiers.base_model import graph_cache
+    from photonix.classifiers.object.model import ObjectModel
+    from photonix.classifiers.model_manager import get_model_manager
+
+    manager = get_model_manager()
+    model = ObjectModel()
+    model._ensure_loaded()
+
+    # Register directly so we exercise unload_model without get_model's
+    # memory/cooldown gating
+    with manager._state_lock:
+        manager._model_instances['object'] = model
+        manager._last_used['object'] = time.time()
+
+    assert [k for k in graph_cache if k.startswith('object:')]
+    assert f'{model.graph_cache_key}:session' in graph_cache
+
+    assert manager.unload_model('object') is True
+
+    assert not [k for k in graph_cache if k.startswith('object:')]
+    assert not manager.is_loaded('object')
+
+
+def test_close_model_session_closes_closable_session():
+    # Session cleanup must call close() on sessions that expose one; ONNX
+    # Runtime sessions have no close() and are left for deletion + gc. Use a
+    # fake closable session and a close-less one so both cleanup branches stay
+    # covered regardless of which framework a model uses.
+    from unittest.mock import MagicMock
+
+    from photonix.classifiers.model_manager import get_model_manager
+
+    manager = get_model_manager()
+
+    fake_model = MagicMock()
+    fake_model.session = MagicMock()  # has a callable close()
+    manager._close_model_session('fake_closable', fake_model)
+    fake_model.session.close.assert_called_once()
+
+    # A session object without a close() attribute (like ORT) must not raise
+    class SessionWithoutClose:
+        pass
+
+    ort_like_model = MagicMock()
+    ort_like_model.session = SessionWithoutClose()
+    manager._close_model_session('fake_ort', ort_like_model)  # must not raise
+
+
+def test_face_predict_boxes_in_original_pixel_space(tmpdir):
+    # After capping inference resolution, face boxes and keypoints must be
+    # mapped back into the full-res pixel space of the (upscaled) original -
+    # run_on_photo aligns faces from the full-res image, so coordinates staying
+    # in downscaled space would wreck the ArcFace embeddings
     from photonix.classifiers.face.model import FaceModel
-    from photonix.classifiers.face.deepface.commons.distance import findEuclideanDistance
 
-    TRAIN_FACES = [
-        'Boris_Becker_0003.jpg',
-        'Boris_Becker_0004.jpg',
-        'David_Beckham_0001.jpg',
-        'David_Beckham_0002.jpg',
-    ]
-    TEST_FACES = [
-        # Test image, nearest match in TRAIN_FACES, distance (3DP)
-        ('Boris_Becker_0005.jpg', 1, '9.897'),
-        ('David_Beckham_0010.jpg', 2, '10.351'),
-        ('Barbara_Becker_0001.jpg', 2, '15.732'),
-    ]
+    model = FaceModel()
+    small_path = str(Path(__file__).parent / 'photos' / 'faces' / 'Boris_Becker_0003.jpg')
 
-    embedding_cache = []
+    small_results = model.predict(small_path)
+    assert len(small_results) == 1
+    small_box = small_results[0]['box']
+
+    small_img = Image.open(small_path)
+    factor = 2500 / max(small_img.size)  # 250px fixture -> 2500px canvas, i.e. 10x
+    large_size = (round(small_img.size[0] * factor), round(small_img.size[1] * factor))
+    large_path = str(Path(tmpdir) / 'boris_large.jpg')
+    small_img.resize(large_size, Image.Resampling.BILINEAR).save(large_path)
+
+    large_results = model.predict(large_path)
+    assert len(large_results) == 1
+    large_box = large_results[0]['box']
+
+    # Each box value should be ~factor (10x) the small-image detection, well
+    # away from the ~4x that a non-scaled (downscaled-space) box would give
+    for small_v, large_v in zip(small_box, large_box):
+        expected = small_v * factor
+        assert abs(large_v - expected) <= 0.06 * expected + 2, (small_box, large_box)
+
+    # Keypoints must be scaled the same way
+    for name, (kx, ky) in large_results[0]['keypoints'].items():
+        sx, sy = small_results[0]['keypoints'][name]
+        assert abs(kx - sx * factor) <= 0.06 * sx * factor + 2
+        assert abs(ky - sy * factor) <= 0.06 * sy * factor + 2
+
+    # And the box must sit within the full-res upscaled image bounds
+    x, y, w, h = large_box
+    assert 0 <= x and 0 <= y
+    assert x + w <= large_size[0]
+    assert y + h <= large_size[1]
+
+
+def test_face_predict():
+    # SCRFD detection + ArcFace embeddings. Embeddings are 512-D and
+    # L2-normalized, so distances are calibrated differently from the old
+    # FaceNet stack - we assert identity structure (same-identity nearer than
+    # cross-identity, with a clear threshold margin) rather than exact goldens.
+    import numpy as np
+
+    from photonix.classifiers.face.model import (
+        FaceModel, find_euclidean_distance, DISTANCE_THRESHOLD, EMBEDDING_SIZE)
+
+    faces_dir = Path(__file__).parent / 'photos' / 'faces'
+
     model = FaceModel()
     model.library_id = '00000000-0000-0000-0000-000000000000'
 
-    # Calculate embeddings for training faces
-    for fn in TRAIN_FACES:
-        path = str(Path(__file__).parent / 'photos' / 'faces' / fn)
-        image_data = Image.open(path)
-        embedding = model.get_face_embedding(image_data)
-        embedding_cache.append(embedding)
+    def embed_fixture(fn):
+        # Detect the face, then embed the highest-confidence (planted "hero")
+        # detection using its landmarks for proper ArcFace alignment.
+        path = str(faces_dir / fn)
+        detections = model.predict(path)
+        assert detections, f'SCRFD detected no face in {fn}'
+        best = max(detections, key=lambda d: d['confidence'])
+        img = np.asarray(Image.open(path).convert('RGB'))
+        return model.get_face_embedding(img, keypoints=best['keypoints'])
 
-    training_data = [(i, embedding) for i, embedding in enumerate(embedding_cache)]
+    TRAIN_FACES = [
+        ('Boris_Becker_0003.jpg', 'Boris'),
+        ('Boris_Becker_0004.jpg', 'Boris'),
+        ('David_Beckham_0001.jpg', 'David'),
+        ('David_Beckham_0002.jpg', 'David'),
+    ]
+    train_embeddings = [embed_fixture(fn) for fn, _ in TRAIN_FACES]
+    train_identities = [ident for _, ident in TRAIN_FACES]
+    training_data = list(enumerate(train_embeddings))
 
-    # Compare test faces using brute force Euclidian calculations
-    for fn, expected_nearest, expected_distance in TEST_FACES:
-        path = str(Path(__file__).parent / 'photos' / 'faces' / fn)
-        image_data = Image.open(path)
-        embedding = model.get_face_embedding(image_data)
-        nearest, distance = model.find_closest_face_tag_by_brute_force(embedding, target_data=training_data)
+    # Embeddings are 512-D and unit-norm
+    for emb in train_embeddings:
+        vec = np.asarray(emb)
+        assert vec.shape == (EMBEDDING_SIZE,)
+        assert abs(np.linalg.norm(vec) - 1.0) < 1e-3
 
-        assert nearest == expected_nearest
-        assert '{:.3f}'.format(distance) == expected_distance
-        assert findEuclideanDistance(embedding, embedding_cache[nearest]) == distance
+    # Boris_Becker_0005's nearest training face is a Boris, below threshold
+    boris = embed_fixture('Boris_Becker_0005.jpg')
+    nearest, distance = model.find_closest_face_tag_by_brute_force(boris, target_data=training_data)
+    assert train_identities[nearest] == 'Boris'
+    assert distance < DISTANCE_THRESHOLD
+    assert abs(find_euclidean_distance(boris, train_embeddings[nearest]) - distance) < 1e-6
 
-    # Train ANN index
+    # David_Beckham_0010's nearest is a David, below threshold
+    david = embed_fixture('David_Beckham_0010.jpg')
+    nearest, distance = model.find_closest_face_tag_by_brute_force(david, target_data=training_data)
+    assert train_identities[nearest] == 'David'
+    assert distance < DISTANCE_THRESHOLD
+
+    # Barbara Becker has no match in the training set, so her nearest-neighbour
+    # distance is ABOVE the match threshold
+    barbara = embed_fixture('Barbara_Becker_0001.jpg')
+    _, distance = model.find_closest_face_tag_by_brute_force(barbara, target_data=training_data)
+    assert distance > DISTANCE_THRESHOLD
+
+    # same-identity distance < threshold < cross-identity distance
+    first_david_idx = train_identities.index('David')
+    same_identity = find_euclidean_distance(boris, train_embeddings[0])
+    cross_identity = find_euclidean_distance(boris, train_embeddings[first_david_idx])
+    assert same_identity < DISTANCE_THRESHOLD < cross_identity
+
+    # The ANN index agrees with the brute-force nearest neighbour
+    os.makedirs(Path(settings.MODEL_DIR) / 'face', exist_ok=True)
     model.retrain_face_similarity_index(training_data=training_data)
+    ann_nearest, ann_distance = model.find_closest_face_tag_by_ann(boris)
+    assert train_identities[ann_nearest] == 'Boris'
+    assert ann_distance < DISTANCE_THRESHOLD
+    # Annoy stores vectors as float32, so its distance agrees with the float64
+    # numpy recomputation only to within the float32 noise floor
+    assert abs(find_euclidean_distance(boris, train_embeddings[ann_nearest]) - ann_distance) < 1e-4
 
-    # Compare test faces using ANN trained index
-    for fn, expected_nearest, expected_distance in TEST_FACES:
-        path = str(Path(__file__).parent / 'photos' / 'faces' / fn)
-        image_data = Image.open(path)
-        embedding = model.get_face_embedding(image_data)
-        nearest, distance = model.find_closest_face_tag_by_ann(embedding)
-
-        assert nearest == expected_nearest
-        assert '{:.3f}'.format(distance) == expected_distance
-        assert abs(findEuclideanDistance(embedding, embedding_cache[nearest]) - distance) < 0.000001
-
-    # Tidy up ANN model training
+    # Tidy up ANN index files
     for fn in [
-        f'faces_{model.library_id}.ann',
-        f'faces_tag_ids_{model.library_id}.json',
-        f'retrained_version_{model.library_id}.txt',
+        f'{model.library_id}_faces.ann',
+        f'{model.library_id}_faces_tag_ids.json',
+        f'{model.library_id}_retrained_version.txt',
     ]:
         try:
             os.remove(Path(settings.MODEL_DIR) / 'face' / fn)
-        except:
+        except OSError:
             pass

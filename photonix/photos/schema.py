@@ -337,6 +337,8 @@ class TaskType(graphene.ObjectType):
     classify_object = graphene.types.generic.GenericScalar()
     classify_style = graphene.types.generic.GenericScalar()
     classify_face = graphene.types.generic.GenericScalar()
+    classify_event = graphene.types.generic.GenericScalar()
+    classify_clip = graphene.types.generic.GenericScalar()
 
 
 class PhotosAroundType(graphene.ObjectType):
@@ -344,6 +346,12 @@ class PhotosAroundType(graphene.ObjectType):
     photo_ids = graphene.List(graphene.String)
     rotations = graphene.types.generic.GenericScalar()
     current_index = graphene.Int()
+
+
+class SemanticSearchResult(graphene.ObjectType):
+    """A photo matched by CLIP semantic search, with its similarity score."""
+    photo = graphene.Field(PhotoNode)
+    score = graphene.Float()
 
 
 class Query(graphene.ObjectType):
@@ -365,6 +373,13 @@ class Query(graphene.ObjectType):
     photo = graphene.Field(PhotoNode, id=graphene.UUID())
     all_photos = DjangoFilterConnectionField(PhotoNode, filterset_class=PhotoFilter, max_limit=None)
     map_photos = DjangoFilterConnectionField(PhotoNode, filterset_class=PhotoFilter)
+    semantic_search_photos = graphene.List(
+        SemanticSearchResult,
+        library_id=graphene.UUID(required=True),
+        query=graphene.String(required=True),
+        first=graphene.Int(default_value=50),
+        description="Search a library's photos by natural-language description using CLIP embeddings",
+    )
     photos_around = graphene.Field(
         PhotosAroundType,
         photo_id=graphene.UUID(required=True),
@@ -485,6 +500,59 @@ class Query(graphene.ObjectType):
     def resolve_map_photos(self, info, **kwargs):
         user = info.context.user
         return Photo.objects.filter(library__users__user=user, deleted=False).exclude(latitude__isnull=True, longitude__isnull=True)
+
+    @login_required
+    def resolve_semantic_search_photos(self, info, **kwargs):
+        """Rank a library's photos by CLIP similarity to a natural-language query.
+
+        Scoped to libraries the requesting user is a member of so results can
+        never leak another user's photos - the same authorization the other
+        photo queries enforce via for_user()/library__users__user.
+        """
+        user = info.context.user
+        library_id = kwargs.get('library_id')
+        query = kwargs.get('query')
+        # Server-side cap: the query is un-paginated, so an arbitrary `first`
+        # would make the response (and the ANN over-fetch) unbounded.
+        first = min(max(kwargs.get('first', 50), 1), 500)
+
+        # Only search libraries this user belongs to, and only when the
+        # library has opted in to CLIP - otherwise this query would trigger
+        # the ~340 MB model download the toggle exists to prevent.
+        library = Library.objects.filter(id=library_id, users__user=user).first()
+        if library is None or not library.classification_clip_enabled:
+            return []
+        if not query or not query.strip():
+            return []
+
+        from photonix.classifiers.clip.model import semantic_search
+        from photonix.classifiers.model_manager import InsufficientMemoryError
+        try:
+            ranked = semantic_search(library_id, query, first=first)
+        except InsufficientMemoryError:
+            # Memory gate / load-cooldown contention with the classifier
+            # processes - transient, so tell the user to retry rather than
+            # surfacing the internal exception text.
+            raise GraphQLError(
+                'Semantic search is temporarily unavailable while models are '
+                'loading. Please try again in a few seconds.')
+        if not ranked:
+            return []
+
+        # Fetch the matched photos in one query, scoped to the user, then keep
+        # the similarity ordering the search returned.
+        photos = Photo.objects.filter(
+            id__in=[photo_id for photo_id, _ in ranked],
+            library__users__user=user,
+            deleted=False,
+        )
+        photos_by_id = {str(photo.id): photo for photo in photos}
+        results = []
+        for photo_id, score in ranked:
+            photo = photos_by_id.get(photo_id)
+            if photo is not None:
+                results.append(SemanticSearchResult(photo=photo, score=score))
+        return results
 
     @login_required
     def resolve_photos_around(self, info, **kwargs):
@@ -747,7 +815,9 @@ class Query(graphene.ObjectType):
             "classify_location": count_remaining_task('classify.location'),
             "classify_object": count_remaining_task('classify.object'),
             "classify_style": count_remaining_task('classify.style'),
-            "classify_face": count_remaining_task('classify.face')}
+            "classify_face": count_remaining_task('classify.face'),
+            "classify_event": count_remaining_task('classify.event'),
+            "classify_clip": count_remaining_task('classify.clip')}
 
 
 class LibraryInput(graphene.InputObjectType):
@@ -758,6 +828,8 @@ class LibraryInput(graphene.InputObjectType):
     classification_style_enabled = graphene.Boolean()
     classification_object_enabled = graphene.Boolean()
     classification_face_enabled = graphene.Boolean()
+    classification_event_enabled = graphene.Boolean()
+    classification_clip_enabled = graphene.Boolean()
     source_folder = graphene.String(required=False)
     watch_photos = graphene.Boolean(required=False)
     user_id = graphene.ID()
@@ -929,6 +1001,68 @@ class UpdateLibraryFaceEnabled(graphene.Mutation):
             return UpdateLibraryFaceEnabled(ok=ok, classification_face_enabled=None)
 
 
+class UpdateLibraryEventEnabled(graphene.Mutation):
+    """To update data in database that will be passed from frontend EventEnabled api."""
+
+    class Arguments:
+        """To set arguments in for mute method."""
+
+        input = LibraryInput(required=False)
+
+    ok = graphene.Boolean()
+    classification_event_enabled = graphene.Boolean()
+
+    @staticmethod
+    def mutate(root, info, input=None):
+        """Method to save the updated data for EventEnabled api."""
+        ok = False
+        user = info.context.user
+        libraries = Library.objects.filter(users__user=user, users__owner=True, id=input.library_id)
+        if libraries and str(input.get('classification_event_enabled')) != 'None':
+            library_obj = libraries[0]
+            library_obj.classification_event_enabled = input.classification_event_enabled
+            library_obj.save()
+            ok = True
+            return UpdateLibraryEventEnabled(
+                ok=ok,
+                classification_event_enabled=library_obj.classification_event_enabled)
+        if not libraries:
+            raise Exception('User is not the owner of library!')
+        else:
+            return UpdateLibraryEventEnabled(ok=ok, classification_event_enabled=None)
+
+
+class UpdateLibraryClipEnabled(graphene.Mutation):
+    """To update data in database that will be passed from frontend ClipEnabled api."""
+
+    class Arguments:
+        """To set arguments in for mute method."""
+
+        input = LibraryInput(required=False)
+
+    ok = graphene.Boolean()
+    classification_clip_enabled = graphene.Boolean()
+
+    @staticmethod
+    def mutate(root, info, input=None):
+        """Method to save the updated data for ClipEnabled api."""
+        ok = False
+        user = info.context.user
+        libraries = Library.objects.filter(users__user=user, users__owner=True, id=input.library_id)
+        if libraries and str(input.get('classification_clip_enabled')) != 'None':
+            library_obj = libraries[0]
+            library_obj.classification_clip_enabled = input.classification_clip_enabled
+            library_obj.save()
+            ok = True
+            return UpdateLibraryClipEnabled(
+                ok=ok,
+                classification_clip_enabled=library_obj.classification_clip_enabled)
+        if not libraries:
+            raise Exception('User is not the owner of library!')
+        else:
+            return UpdateLibraryClipEnabled(ok=ok, classification_clip_enabled=None)
+
+
 class UpdateLibrarySourceFolder(graphene.Mutation):
     """To update data in database that will be passed from frontend SourceFolder api."""
 
@@ -1000,6 +1134,8 @@ class UpdateLibraryInput(graphene.InputObjectType):
     classification_style_enabled = graphene.Boolean()
     classification_object_enabled = graphene.Boolean()
     classification_face_enabled = graphene.Boolean()
+    classification_event_enabled = graphene.Boolean()
+    classification_clip_enabled = graphene.Boolean()
 
 
 LIBRARY_CLASSIFICATION_FIELDS = (
@@ -1008,6 +1144,8 @@ LIBRARY_CLASSIFICATION_FIELDS = (
     'classification_style_enabled',
     'classification_object_enabled',
     'classification_face_enabled',
+    'classification_event_enabled',
+    'classification_clip_enabled',
 )
 
 
@@ -1385,6 +1523,14 @@ class ImageAnalysis(graphene.Mutation):
         library_obj.classification_style_enabled = input.classification_style_enabled
         library_obj.classification_object_enabled = input.classification_object_enabled
         library_obj.classification_face_enabled = input.classification_face_enabled
+        # Older clients (e.g. the mobile app) predate these two fields and omit
+        # them; the columns are NOT NULL, so fall back to the pre-existing
+        # behaviour: event detection always ran, CLIP search didn't exist.
+        library_obj.classification_event_enabled = (
+            True if input.classification_event_enabled is None
+            else input.classification_event_enabled)
+        library_obj.classification_clip_enabled = (
+            bool(input.classification_clip_enabled))
         library_obj.save()
         # Only auto-login as part of genuine first-run onboarding, i.e. when this
         # user is completing image-analysis configuration for the very first time.
@@ -1715,6 +1861,8 @@ class Mutation(graphene.ObjectType):
     update_style_enabled = UpdateLibraryStyleEnabled.Field()
     update_object_enabled = UpdateLibraryObjectEnabled.Field()
     update_face_enabled = UpdateLibraryFaceEnabled.Field()
+    update_event_enabled = UpdateLibraryEventEnabled.Field()
+    update_clip_enabled = UpdateLibraryClipEnabled.Field()
     update_source_folder = UpdateLibrarySourceFolder.Field()
     update_watch_photos = UpdateLibraryWatchPhotos.Field()
     update_library = UpdateLibrary.Field()

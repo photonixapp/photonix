@@ -51,6 +51,18 @@ const CLASSIFIERS = [
     label: 'Face Detection',
     description: 'Detect and group photos by faces for people-based browsing',
   },
+  {
+    key: 'classificationEventEnabled' as const,
+    label: 'Event Tagging',
+    description:
+      'Tag photos taken on holidays like Christmas or Halloween based on the date taken',
+  },
+  {
+    key: 'classificationClipEnabled' as const,
+    label: 'Semantic Search (CLIP)',
+    description:
+      'Search photos by describing them in natural language. Downloads a ~340 MB model.',
+  },
 ]
 
 type ToggleKey =
@@ -174,6 +186,8 @@ interface LibrarySettingShape {
     classificationFaceEnabled: boolean
     classificationStyleEnabled: boolean
     classificationObjectEnabled: boolean
+    classificationEventEnabled: boolean
+    classificationClipEnabled: boolean
   }
   sourceFolder: string | null
   watchPhotos: boolean | null
@@ -199,6 +213,8 @@ function useLibraryToggles(
       classificationFaceEnabled: setting.library.classificationFaceEnabled,
       classificationStyleEnabled: setting.library.classificationStyleEnabled,
       classificationObjectEnabled: setting.library.classificationObjectEnabled,
+      classificationEventEnabled: setting.library.classificationEventEnabled,
+      classificationClipEnabled: setting.library.classificationClipEnabled,
     }),
     [setting]
   )
@@ -215,7 +231,12 @@ function useLibraryToggles(
     }
     setOverrides((prev) => ({ ...prev, [key]: newValue }))
     const input: UpdateLibraryInput = { libraryId, [key]: newValue }
-    updateLibrary({ variables: { input } }).catch((err: unknown) => {
+    updateLibrary({
+      variables: { input },
+      // The libraries store feeds the SearchBar's semantic-search toggle, so
+      // refresh it when CLIP changes rather than waiting for a reload.
+      refetchQueries: key === 'classificationClipEnabled' ? ['GetAllLibraries'] : [],
+    }).catch((err: unknown) => {
       setOverrides((prev) => ({ ...prev, [key]: !newValue }))
       addToast(err instanceof Error ? err.message : "Couldn't save setting")
     })

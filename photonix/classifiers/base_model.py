@@ -18,17 +18,52 @@ graph_cache = {}
 
 logger = logging.getLogger(__name__)
 
-# Lazy-loaded TensorFlow module, shared by all classifiers that need it
-tf = None
+
+def _get_thread_settings():
+    """Return (intra_op, inter_op) thread caps; 0 means leave the framework default."""
+    try:
+        from django.conf import settings
+        return (settings.CLASSIFIER_INTRA_OP_THREADS,
+                settings.CLASSIFIER_INTER_OP_THREADS)
+    except Exception:
+        return (2, 2)
 
 
-def ensure_tensorflow():
-    """Lazy load TensorFlow on first use."""
-    global tf
-    if tf is None:
-        import tensorflow as _tf
-        tf = _tf
-    return tf
+def _get_memory_arena_setting():
+    """Whether ORT sessions should use the CPU memory arena (see settings)."""
+    try:
+        from django.conf import settings
+        return settings.CLASSIFIER_ORT_MEMORY_ARENA
+    except Exception:
+        return False
+
+
+# Lazy-loaded ONNX Runtime module, shared by all classifiers that need it
+ort = None
+
+
+def ensure_onnxruntime():
+    """Lazy load ONNX Runtime on first use."""
+    global ort
+    if ort is None:
+        import onnxruntime as _ort
+        ort = _ort
+    return ort
+
+
+def create_ort_session(model_path):
+    """Build a CPU onnxruntime InferenceSession for the model at model_path,
+    applying the classifier intra/inter op thread caps from settings."""
+    _ort = ensure_onnxruntime()
+    intra, inter = _get_thread_settings()
+    options = _ort.SessionOptions()
+    if intra:
+        options.intra_op_num_threads = intra
+    if inter:
+        options.inter_op_num_threads = inter
+    options.enable_cpu_mem_arena = _get_memory_arena_setting()
+    return _ort.InferenceSession(str(model_path), sess_options=options,
+                                 providers=['CPUExecutionProvider'])
 
 
 class BaseModel:

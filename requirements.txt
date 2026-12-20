@@ -1,6 +1,5 @@
-tensorflow==2.21.0
+onnxruntime==1.27.0
 numpy==2.5.1
-scipy==1.17.1
 matplotlib==3.11.1
 opencv-python-headless==4.13.0.92
 annoy==1.17.3
@@ -20,6 +19,7 @@ asyncinotify==4.4.4
 python-dateutil==2.9.0.post0
 pytz==2026.2
 pyshp==3.1.4
+regex==2026.7.19
 requests==2.34.2
 
 python-redis-lock==4.0.1

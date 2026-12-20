@@ -19,6 +19,13 @@ stop-prd:
 build-prd:
 	$(DOCKER_COMPOSE_PRD) build
 
+# Optional ML sidecar image (runs only the classification processors).
+# See the "Running classification in a separate container" section of README.md.
+# DOCKER_BUILDKIT=1 because Dockerfile.ml uses `RUN --mount=type=secret`, which
+# the legacy builder can't parse.
+build-ml:
+	DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.ml -t photonix-ml .
+
 restart:
 	$(DOCKER_COMPOSE_DEV) restart photonix
 
