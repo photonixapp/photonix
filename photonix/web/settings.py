@@ -31,6 +31,11 @@ HTTPS = os.environ.get('HTTPS', 'true').lower() in ('1', 'true', 'yes')
 SESSION_COOKIE_SECURE = HTTPS
 CSRF_COOKIE_SECURE = HTTPS
 CSRF_FAILURE_VIEW = 'photonix.web.views.csrf_failure'
+# Behind a TLS-terminating proxy Django sees plain HTTP, so browser Origin
+# headers (https://...) must be trusted explicitly, e.g.
+# CSRF_TRUSTED_ORIGINS=https://photos.example.com
+CSRF_TRUSTED_ORIGINS = [
+    o for o in os.environ.get('CSRF_TRUSTED_ORIGINS', '').split(',') if o]
 
 # Application definition
 
@@ -219,6 +224,9 @@ CLASSIFIER_WATCHDOG_INTERVAL_SECONDS = int(os.environ.get('CLASSIFIER_WATCHDOG_I
 CLASSIFIER_MEMORY_BUFFER_MB = int(os.environ.get('CLASSIFIER_MEMORY_BUFFER_MB', 500))  # Safety buffer
 CLASSIFIER_MEMORY_RETRY_SECONDS = int(os.environ.get('CLASSIFIER_MEMORY_RETRY_SECONDS', 30))  # 30 sec retry
 CLASSIFIER_LOAD_COOLDOWN_SECONDS = int(os.environ.get('CLASSIFIER_LOAD_COOLDOWN', 15))
+# Exit a classifier process once its last model is unloaded so supervisord
+# restarts it clean - unloading alone does not return memory to the OS
+CLASSIFIER_EXIT_WHEN_IDLE = os.environ.get('CLASSIFIER_EXIT_WHEN_IDLE', '1') != '0'
 
 # Classifier inference performance tuning
 # Longest edge (px) that images are downscaled to before running detection

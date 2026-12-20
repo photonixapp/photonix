@@ -177,12 +177,12 @@ export function SearchBar() {
   return (
     <div
       ref={containerRef}
-      className="relative bg-neutral-800 rounded-b-lg px-2 py-1"
+      className="relative bg-neutral-800 rounded-b-lg"
       data-testid="search-bar"
     >
       {/* Filters vs. natural-language mode toggle (only when CLIP is enabled) */}
       {semanticAvailable && (
-        <div className="flex justify-end pb-1" data-testid="search-mode-toggle">
+        <div className="flex justify-end pr-2 pt-1.5" data-testid="search-mode-toggle">
           <div className="flex rounded-md bg-neutral-900 p-0.5 text-xs">
             <button
               type="button"
@@ -215,7 +215,7 @@ export function SearchBar() {
       )}
 
       <div
-        className="flex items-center gap-2 flex-wrap"
+        className="flex items-center gap-2 flex-wrap pl-3 pr-2 py-1.5"
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >

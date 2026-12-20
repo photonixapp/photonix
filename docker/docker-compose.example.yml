@@ -50,6 +50,8 @@ services:
       POSTGRES_PASSWORD: password
       REDIS_HOST: redis
       ALLOWED_HOSTS: '*'
+      # Public URL(s) when served over HTTPS behind a proxy, comma-separated
+      # CSRF_TRUSTED_ORIGINS: https://photos.example.com
       # Uncomment to move all AI classification into the separate photonix-ml
       # service below (e.g. to run it on a beefier machine). This container
       # then runs the web tier and the import/thumbnail/raw pipeline; the one
