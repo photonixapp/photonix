@@ -499,6 +499,10 @@ def _sweep_one(pf):
 # `prune_caches` trims; nothing here ever touches the bucket or a source file.
 
 STAGING_PREFIX_FETCH = 'fetch-'
+# Plaintext staging of storage_fsck --deep and of the manifest writer
+STAGING_PREFIX_FSCK = 'fsck-'
+STAGING_PREFIX_MANIFEST = 'manifest-'
+LEFTOVER_PREFIXES = ('.fetch-', 'fetch-', STAGING_PREFIX_FSCK, STAGING_PREFIX_MANIFEST)
 FETCH_PARTIAL_PREFIX = '.fetch-'
 FETCH_LOCK_SECONDS = 120
 # How long a request waits for another process fetching the same object
@@ -1187,7 +1191,7 @@ def _remove_old_leftovers(directory, now):
     except (FileNotFoundError, NotADirectoryError):
         return 0
     for entry in entries:
-        if not (entry.name.startswith(FETCH_PARTIAL_PREFIX) or entry.name.startswith(STAGING_PREFIX_FETCH)):
+        if not entry.name.startswith(LEFTOVER_PREFIXES):
             continue
         if entry.is_symlink():
             continue

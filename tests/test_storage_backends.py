@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -84,7 +85,9 @@ def test_round_trip(backend, workdir):
     assert info.key == key
     assert info.size == len(data)
 
-    assert backend.head(key) == ObjectInfo(key=key, size=len(data), etag=info.etag)
+    head = backend.head(key)
+    assert head.last_modified is not None and head.last_modified.tzinfo is not None
+    assert replace(head, last_modified=None) == ObjectInfo(key=key, size=len(data), etag=info.etag)
     assert backend.head('1/originals/missing.age') is None
 
     dst = os.path.join(workdir, 'dst', 'deep', 'photo.jpg')
@@ -429,3 +432,16 @@ def test_get_backend_from_location(aws, workdir):
 def test_get_backend_rejects_unknown_backend():
     with pytest.raises(ValueError):
         get_backend(SimpleNamespace(id=uuid.uuid4(), backend='Lo', updated_at=None))
+
+
+def test_s3_copy_is_server_side_and_respects_prefix(aws, workdir):
+    backend = s3_backend(prefix='p/')
+    path = os.path.join(workdir, 'f')
+    write(path, b'hello')
+    backend.put_file(path, 'lib/originals/a')
+    backend.copy('lib/originals/a', 'lib/quarantine/20260101/originals/a')
+    assert backend.head('lib/quarantine/20260101/originals/a').size == 5
+    assert backend.head('lib/originals/a').size == 5
+    assert aws.get_object(Bucket=BUCKET, Key='p/lib/quarantine/20260101/originals/a')['Body'].read() == b'hello'
+    with pytest.raises(ObjectNotFound):
+        backend.copy('lib/originals/missing', 'lib/quarantine/x')

@@ -41,6 +41,14 @@ class Command(BaseCommand):
         except Exception:
             logger.exception('Housekeeping: pruning the remote file caches failed')
 
+        # Nightly encrypted manifest of every remote library (once per day each;
+        # isolated so a bucket problem can't stop the rest of housekeeping)
+        try:
+            from photonix.storage.integrity import run_nightly_manifests
+            run_nightly_manifests()
+        except Exception:
+            logger.exception('Housekeeping: writing the library manifests failed')
+
         # Regenerate any outdated thumbnails
         photos = Photo.objects.filter(thumbnailed_version__lt=THUMBNAILER_VERSION)
         if photos.count():

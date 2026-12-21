@@ -14,6 +14,7 @@ import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Iterator, Optional, Protocol
 
 from django.conf import settings
@@ -43,6 +44,7 @@ class ObjectInfo:
     key: str
     size: int
     etag: Optional[str] = None
+    last_modified: Optional[datetime] = None
 
 
 class StorageBackend(Protocol):
@@ -50,6 +52,7 @@ class StorageBackend(Protocol):
     def get_to_file(self, key: str, local_path: str) -> None: ...
     def head(self, key: str) -> Optional[ObjectInfo]: ...
     def delete(self, key: str) -> None: ...
+    def copy(self, src_key: str, dst_key: str) -> None: ...
     def list(self, prefix: str = '') -> Iterator[ObjectInfo]: ...
     def test_connection(self) -> tuple[bool, str]: ...
 
@@ -154,10 +157,18 @@ class LocalBackend:
         path = self._path(key)
         if not os.path.isfile(path):
             return None
-        return ObjectInfo(key=key, size=os.path.getsize(path), etag=None)
+        stat = os.stat(path)
+        return ObjectInfo(key=key, size=stat.st_size, etag=None,
+                          last_modified=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc))
 
     def delete(self, key):
         _remove_quietly(self._path(key))
+
+    def copy(self, src_key, dst_key):
+        src = self._path(src_key)
+        if not os.path.isfile(src):
+            raise ObjectNotFound(src_key)
+        self.put_file(src, dst_key)
 
     def list(self, prefix=''):
         for dirpath, dirnames, filenames in os.walk(self.root):
@@ -168,7 +179,9 @@ class LocalBackend:
                 path = os.path.join(dirpath, filename)
                 key = os.path.relpath(path, self.root).replace(os.sep, '/')
                 if key.startswith(prefix):
-                    yield ObjectInfo(key=key, size=os.path.getsize(path), etag=None)
+                    stat = os.stat(path)
+                    yield ObjectInfo(key=key, size=stat.st_size, etag=None,
+                                     last_modified=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc))
 
     def test_connection(self):
         return _round_trip(self)
@@ -341,7 +354,8 @@ class S3Backend:
                 return None
             raise
         etag = response.get('ETag')
-        return ObjectInfo(key=key, size=response['ContentLength'], etag=etag.strip('"') if etag else None)
+        return ObjectInfo(key=key, size=response['ContentLength'], etag=etag.strip('"') if etag else None,
+                          last_modified=response.get('LastModified'))
 
     def _require_bucket(self):
         from botocore.exceptions import ClientError
@@ -375,6 +389,19 @@ class S3Backend:
                 VersionId=version_id if version_id else 'null',
             )
 
+    def copy(self, src_key, dst_key):
+        """Server-side copy of the current version of src_key to dst_key. boto3's managed
+        copy switches to multipart copy for objects over its threshold (the 5 GB single-call limit)."""
+        from botocore.exceptions import ClientError
+
+        try:
+            self.client.copy({'Bucket': self.bucket, 'Key': self._full_key(src_key)},
+                             self.bucket, self._full_key(dst_key))
+        except ClientError as e:
+            if _is_not_found(e):
+                raise ObjectNotFound(src_key) from e
+            raise
+
     def list(self, prefix=''):
         paginator = self.read_client.get_paginator('list_objects_v2')
         for page in paginator.paginate(Bucket=self.bucket, Prefix=self.prefix + prefix):
@@ -384,6 +411,7 @@ class S3Backend:
                     key=self._relative_key(item['Key']),
                     size=item['Size'],
                     etag=etag.strip('"') if etag else None,
+                    last_modified=item.get('LastModified'),
                 )
 
     def test_connection(self):

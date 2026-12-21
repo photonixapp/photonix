@@ -1,6 +1,6 @@
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
-from photonix.photos.management.commands._storage_helpers import NoAbbrevMixin
+from photonix.photos.management.commands._storage_helpers import NoAbbrevMixin, get_library
 from photonix.photos.models import Library
 from photonix.photos.utils.organise import import_photos_from_dir, import_photos_to_remote_library
 from photonix.photos.utils.system import missing_system_dependencies
@@ -13,7 +13,7 @@ class Command(NoAbbrevMixin, BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('paths', nargs='+')
-        parser.add_argument('--library', help='ID of the library to import photos into (required if more than one library exists)')
+        parser.add_argument('--library', help='ID or name of the library to import photos into (required if more than one library exists)')
         parser.add_argument('--delete-after-import', action='store_true', help='Libraries kept in object storage only: delete each source file once its upload is verified')
 
     def import_photos(self, paths, library_id=None, delete_after_import=False):
@@ -24,9 +24,9 @@ class Command(NoAbbrevMixin, BaseCommand):
 
         if library_id:
             try:
-                library = Library.objects.get(id=library_id)
-            except Library.DoesNotExist:
-                logger.critical('No library exists with ID {}'.format(library_id))
+                library = get_library(library_id)
+            except CommandError as e:
+                logger.critical(str(e))
                 exit(1)
         else:
             libraries = list(Library.objects.all()[:2])

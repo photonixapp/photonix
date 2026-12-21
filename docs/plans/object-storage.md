@@ -140,7 +140,7 @@ silently implement something else.
   passes on the new config.
 - 2026-12-21 — M5: zoom cap and "Load original" — `tile_source` in `photo_tile`,
   `Photo.tileMaxDimension`, the `loadOriginal` mutation, the viewer cap and the toolbar button —
-  commit COMMIT_M5. Three lenses plus two confirmation rounds. Deviation from §4.6:
+  commit `ecf06844`. Three lenses plus two confirmation rounds. Deviation from §4.6:
   `loadOriginal` does not call `ensure_original_local` inside the request (M4's rule that web
   requests never fetch an original); it queues one `load_original` task per file for
   `storage_processor` and returns `{ok, pending, tileMaxDimension}` at once, and the viewer polls
@@ -158,6 +158,34 @@ silently implement something else.
   `ui/playwright.config.ts` takes `E2E_BASE_URL` (default unchanged) so e2e can target an isolated
   stack. Known: just after a swipe, before the new photo's data arrives, a remote photo is briefly
   uncapped (the viewer can't yet tell remote from local).
+  Walkthrough on `objstore-qa` with a 6000×4000 JPEG and a 4800×3200 DNG imported into the
+  remote library and swept: each showed "Load original", zoom stopped at a 3840 px tile grid
+  (level 4); after clicking, "Loading original…" then the button went (2 s JPEG, 4 s raw incl.
+  conversion) and zoom reached level 5 with visibly finer detail; all 112 tile requests 200.
+  (The stack's `storage_processor` had to be restarted first: it predated the `load_original`
+  task type — a harness note, not a defect; a release restarts every process.)
+- 2026-12-21 — M6: integrity tools — `storage_fsck` (`--deep`, `--delete-orphans`), `storage_manifest`
+  and its nightly `housekeeping` call, `export_library`, `docs/storage.md` and
+  `system/recover_library.sh` — commit COMMIT_M6. Three lenses (C with mutation testing) plus three
+  confirmation rounds. Live check: `storage_fsck --deep` on the `objstore-qa` remote library (14 files,
+  14 originals re-hashed) exits 0. Deviations, all toward never losing a photo: `--delete-orphans`
+  quarantines instead of deleting — a verified server-side copy to `<lib>/quarantine/<YYYYMMDD>/…`,
+  then the original is removed — and only `--purge-quarantine-older-than DAYS` (≥ 30, `--yes`)
+  deletes for good, because no database-based rule can tell a genuine orphan from a photo a
+  database restore forgot; an object is quarantinable only with no row, no retained manifest
+  listing it (unless `--include-manifest-listed`, for deliberate deletions), older than 24 h, and
+  created before a readable, non-shrunken manifest, and the command refuses if any manifest is
+  unreadable; manifests are named `manifest-YYYYMMDDTHHMMSSZ` so a same-day re-run can't overwrite
+  one, and an old manifest rotates only when everything it lists is in the new one or gone from the
+  bucket (newest 7 and the monthly oldest for 12 months always kept); fsck holds only key → size and
+  skips rows changed during the listing, and `--deep` aborts after repeated backend errors and
+  takes `--resume-after`; `export_library` takes a lock in `--to`, falls back from hard links to a
+  rename (exFAT/SMB), puts collisions under `_collisions/` and copies local rows under `_local/`;
+  the recovery script lives in `system/` (only that folder ships in the images), needs `jq` or
+  `python3` besides `rclone` and `age`, restores unmapped and quarantined originals under
+  `_unmapped/` and `_quarantine/`, supports plain locations, and refuses manifest paths that would
+  escape the restore dir; `import_photos --library` takes an id or a name. Known: `--deep` at 8 TB
+  is a long run (resumable); derivatives are checked for presence, not size.
 
 ---
 
@@ -764,12 +792,12 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 **Model:** session — these are the tools that prove nothing was lost.
 
-- [ ] `storage_fsck` per §4.7, including `--deep` and `--delete-orphans`.
-- [ ] `storage_manifest` per §4.7 and its nightly call from `housekeeping`.
-- [ ] `export_library` per §4.7.
-- [ ] `docs/storage.md`: setup, threat model (a hosted operator can read photos; self-host if
+- [x] `storage_fsck` per §4.7, including `--deep` and `--delete-orphans`.
+- [x] `storage_manifest` per §4.7 and its nightly call from `housekeeping`.
+- [x] `export_library` per §4.7.
+- [x] `docs/storage.md`: setup, threat model (a hosted operator can read photos; self-host if
       that matters), key backup, and recovery with only `rclone` and `age`.
-- [ ] Tests in `tests/test_storage_fsck.py`: fsck reports a deleted object, a truncated object,
+- [x] Tests in `tests/test_storage_fsck.py`: fsck reports a deleted object, a truncated object,
       an orphan and a row stuck in `U`, each with a non-zero exit; `--deep` catches an object
       replaced by another valid age file; the manifest decrypts with the library identity and
       lists every object; a recovery test rebuilds the original tree from a `moto` bucket using
