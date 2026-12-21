@@ -9,39 +9,33 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as OnboardingRouteImport } from './routes/onboarding'
-import { Route as LogoutRouteImport } from './routes/logout'
-import { Route as LoginRouteImport } from './routes/login'
 import { Route as AuthenticatedRouteImport } from './routes/_authenticated'
-import { Route as OnboardingIndexRouteImport } from './routes/onboarding/index'
-import { Route as OnboardingStep5RouteImport } from './routes/onboarding/step5'
-import { Route as OnboardingStep4RouteImport } from './routes/onboarding/step4'
-import { Route as OnboardingStep3RouteImport } from './routes/onboarding/step3'
-import { Route as OnboardingStep2RouteImport } from './routes/onboarding/step2'
-import { Route as OnboardingStep1RouteImport } from './routes/onboarding/step1'
-import { Route as OnboardingCompleteRouteImport } from './routes/onboarding/complete'
-import { Route as InviteTokenRouteImport } from './routes/invite/$token'
-import { Route as AuthenticatedSettingsRouteImport } from './routes/_authenticated/settings'
+import { Route as LoginRouteImport } from './routes/login'
+import { Route as LogoutRouteImport } from './routes/logout'
+import { Route as OnboardingRouteImport } from './routes/onboarding'
 import { Route as AuthenticatedBrowseRouteImport } from './routes/_authenticated/_browse'
-import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
+import { Route as AuthenticatedSettingsRouteImport } from './routes/_authenticated/settings'
+import { Route as InviteTokenRouteImport } from './routes/invite/$token'
+import { Route as OnboardingIndexRouteImport } from './routes/onboarding/index'
+import { Route as OnboardingCompleteRouteImport } from './routes/onboarding/complete'
+import { Route as OnboardingStep1RouteImport } from './routes/onboarding/step1'
+import { Route as OnboardingStep2RouteImport } from './routes/onboarding/step2'
+import { Route as OnboardingStep3RouteImport } from './routes/onboarding/step3'
+import { Route as OnboardingStep4RouteImport } from './routes/onboarding/step4'
+import { Route as OnboardingStep5RouteImport } from './routes/onboarding/step5'
 import { Route as AuthenticatedBrowseIndexRouteImport } from './routes/_authenticated/_browse/index'
-import { Route as AuthenticatedSettingsUsersRouteImport } from './routes/_authenticated/settings/users'
-import { Route as AuthenticatedSettingsAccountRouteImport } from './routes/_authenticated/settings/account'
-import { Route as AuthenticatedPhotoIdRouteImport } from './routes/_authenticated/photo/$id'
 import { Route as AuthenticatedBrowseMapRouteImport } from './routes/_authenticated/_browse/map'
-import { Route as AuthenticatedSettingsLibrariesIndexRouteImport } from './routes/_authenticated/settings/libraries/index'
+import { Route as AuthenticatedPhotoIdRouteImport } from './routes/_authenticated/photo/$id'
+import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
+import { Route as AuthenticatedSettingsAccountRouteImport } from './routes/_authenticated/settings/account'
+import { Route as AuthenticatedSettingsUsersRouteImport } from './routes/_authenticated/settings/users'
 import { Route as AuthenticatedBrowseAlbumsIndexRouteImport } from './routes/_authenticated/_browse/albums/index'
-import { Route as AuthenticatedSettingsLibrariesLibraryIdRouteImport } from './routes/_authenticated/settings/libraries/$libraryId'
 import { Route as AuthenticatedBrowseAlbumsAlbumIdRouteImport } from './routes/_authenticated/_browse/albums/$albumId'
+import { Route as AuthenticatedSettingsLibrariesIndexRouteImport } from './routes/_authenticated/settings/libraries/index'
+import { Route as AuthenticatedSettingsLibrariesLibraryIdRouteImport } from './routes/_authenticated/settings/libraries/$libraryId'
 
-const OnboardingRoute = OnboardingRouteImport.update({
-  id: '/onboarding',
-  path: '/onboarding',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LogoutRoute = LogoutRouteImport.update({
-  id: '/logout',
-  path: '/logout',
+const AuthenticatedRoute = AuthenticatedRouteImport.update({
+  id: '/_authenticated',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -49,8 +43,28 @@ const LoginRoute = LoginRouteImport.update({
   path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AuthenticatedRoute = AuthenticatedRouteImport.update({
-  id: '/_authenticated',
+const LogoutRoute = LogoutRouteImport.update({
+  id: '/logout',
+  path: '/logout',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OnboardingRoute = OnboardingRouteImport.update({
+  id: '/onboarding',
+  path: '/onboarding',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthenticatedBrowseRoute = AuthenticatedBrowseRouteImport.update({
+  id: '/_browse',
+  getParentRoute: () => AuthenticatedRoute,
+} as any)
+const AuthenticatedSettingsRoute = AuthenticatedSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => AuthenticatedRoute,
+} as any)
+const InviteTokenRoute = InviteTokenRouteImport.update({
+  id: '/invite/$token',
+  path: '/invite/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OnboardingIndexRoute = OnboardingIndexRouteImport.update({
@@ -58,24 +72,9 @@ const OnboardingIndexRoute = OnboardingIndexRouteImport.update({
   path: '/',
   getParentRoute: () => OnboardingRoute,
 } as any)
-const OnboardingStep5Route = OnboardingStep5RouteImport.update({
-  id: '/step5',
-  path: '/step5',
-  getParentRoute: () => OnboardingRoute,
-} as any)
-const OnboardingStep4Route = OnboardingStep4RouteImport.update({
-  id: '/step4',
-  path: '/step4',
-  getParentRoute: () => OnboardingRoute,
-} as any)
-const OnboardingStep3Route = OnboardingStep3RouteImport.update({
-  id: '/step3',
-  path: '/step3',
-  getParentRoute: () => OnboardingRoute,
-} as any)
-const OnboardingStep2Route = OnboardingStep2RouteImport.update({
-  id: '/step2',
-  path: '/step2',
+const OnboardingCompleteRoute = OnboardingCompleteRouteImport.update({
+  id: '/complete',
+  path: '/complete',
   getParentRoute: () => OnboardingRoute,
 } as any)
 const OnboardingStep1Route = OnboardingStep1RouteImport.update({
@@ -83,23 +82,40 @@ const OnboardingStep1Route = OnboardingStep1RouteImport.update({
   path: '/step1',
   getParentRoute: () => OnboardingRoute,
 } as any)
-const OnboardingCompleteRoute = OnboardingCompleteRouteImport.update({
-  id: '/complete',
-  path: '/complete',
+const OnboardingStep2Route = OnboardingStep2RouteImport.update({
+  id: '/step2',
+  path: '/step2',
   getParentRoute: () => OnboardingRoute,
 } as any)
-const InviteTokenRoute = InviteTokenRouteImport.update({
-  id: '/invite/$token',
-  path: '/invite/$token',
-  getParentRoute: () => rootRouteImport,
+const OnboardingStep3Route = OnboardingStep3RouteImport.update({
+  id: '/step3',
+  path: '/step3',
+  getParentRoute: () => OnboardingRoute,
 } as any)
-const AuthenticatedSettingsRoute = AuthenticatedSettingsRouteImport.update({
-  id: '/settings',
-  path: '/settings',
-  getParentRoute: () => AuthenticatedRoute,
+const OnboardingStep4Route = OnboardingStep4RouteImport.update({
+  id: '/step4',
+  path: '/step4',
+  getParentRoute: () => OnboardingRoute,
 } as any)
-const AuthenticatedBrowseRoute = AuthenticatedBrowseRouteImport.update({
-  id: '/_browse',
+const OnboardingStep5Route = OnboardingStep5RouteImport.update({
+  id: '/step5',
+  path: '/step5',
+  getParentRoute: () => OnboardingRoute,
+} as any)
+const AuthenticatedBrowseIndexRoute =
+  AuthenticatedBrowseIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthenticatedBrowseRoute,
+  } as any)
+const AuthenticatedBrowseMapRoute = AuthenticatedBrowseMapRouteImport.update({
+  id: '/map',
+  path: '/map',
+  getParentRoute: () => AuthenticatedBrowseRoute,
+} as any)
+const AuthenticatedPhotoIdRoute = AuthenticatedPhotoIdRouteImport.update({
+  id: '/photo/$id',
+  path: '/photo/$id',
   getParentRoute: () => AuthenticatedRoute,
 } as any)
 const AuthenticatedSettingsIndexRoute =
@@ -108,38 +124,16 @@ const AuthenticatedSettingsIndexRoute =
     path: '/',
     getParentRoute: () => AuthenticatedSettingsRoute,
   } as any)
-const AuthenticatedBrowseIndexRoute =
-  AuthenticatedBrowseIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthenticatedBrowseRoute,
-  } as any)
-const AuthenticatedSettingsUsersRoute =
-  AuthenticatedSettingsUsersRouteImport.update({
-    id: '/users',
-    path: '/users',
-    getParentRoute: () => AuthenticatedSettingsRoute,
-  } as any)
 const AuthenticatedSettingsAccountRoute =
   AuthenticatedSettingsAccountRouteImport.update({
     id: '/account',
     path: '/account',
     getParentRoute: () => AuthenticatedSettingsRoute,
   } as any)
-const AuthenticatedPhotoIdRoute = AuthenticatedPhotoIdRouteImport.update({
-  id: '/photo/$id',
-  path: '/photo/$id',
-  getParentRoute: () => AuthenticatedRoute,
-} as any)
-const AuthenticatedBrowseMapRoute = AuthenticatedBrowseMapRouteImport.update({
-  id: '/map',
-  path: '/map',
-  getParentRoute: () => AuthenticatedBrowseRoute,
-} as any)
-const AuthenticatedSettingsLibrariesIndexRoute =
-  AuthenticatedSettingsLibrariesIndexRouteImport.update({
-    id: '/libraries/',
-    path: '/libraries/',
+const AuthenticatedSettingsUsersRoute =
+  AuthenticatedSettingsUsersRouteImport.update({
+    id: '/users',
+    path: '/users',
     getParentRoute: () => AuthenticatedSettingsRoute,
   } as any)
 const AuthenticatedBrowseAlbumsIndexRoute =
@@ -148,17 +142,23 @@ const AuthenticatedBrowseAlbumsIndexRoute =
     path: '/albums/',
     getParentRoute: () => AuthenticatedBrowseRoute,
   } as any)
-const AuthenticatedSettingsLibrariesLibraryIdRoute =
-  AuthenticatedSettingsLibrariesLibraryIdRouteImport.update({
-    id: '/libraries/$libraryId',
-    path: '/libraries/$libraryId',
-    getParentRoute: () => AuthenticatedSettingsRoute,
-  } as any)
 const AuthenticatedBrowseAlbumsAlbumIdRoute =
   AuthenticatedBrowseAlbumsAlbumIdRouteImport.update({
     id: '/albums/$albumId',
     path: '/albums/$albumId',
     getParentRoute: () => AuthenticatedBrowseRoute,
+  } as any)
+const AuthenticatedSettingsLibrariesIndexRoute =
+  AuthenticatedSettingsLibrariesIndexRouteImport.update({
+    id: '/libraries/',
+    path: '/libraries/',
+    getParentRoute: () => AuthenticatedSettingsRoute,
+  } as any)
+const AuthenticatedSettingsLibrariesLibraryIdRoute =
+  AuthenticatedSettingsLibrariesLibraryIdRouteImport.update({
+    id: '/libraries/$libraryId',
+    path: '/libraries/$libraryId',
+    getParentRoute: () => AuthenticatedSettingsRoute,
   } as any)
 
 export interface FileRoutesByFullPath {
@@ -319,18 +319,11 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/onboarding': {
-      id: '/onboarding'
-      path: '/onboarding'
-      fullPath: '/onboarding'
-      preLoaderRoute: typeof OnboardingRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/logout': {
-      id: '/logout'
-      path: '/logout'
-      fullPath: '/logout'
-      preLoaderRoute: typeof LogoutRouteImport
+    '/_authenticated': {
+      id: '/_authenticated'
+      path: ''
+      fullPath: '/'
+      preLoaderRoute: typeof AuthenticatedRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -340,11 +333,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/_authenticated': {
-      id: '/_authenticated'
+    '/logout': {
+      id: '/logout'
+      path: '/logout'
+      fullPath: '/logout'
+      preLoaderRoute: typeof LogoutRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/onboarding': {
+      id: '/onboarding'
+      path: '/onboarding'
+      fullPath: '/onboarding'
+      preLoaderRoute: typeof OnboardingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_authenticated/_browse': {
+      id: '/_authenticated/_browse'
       path: ''
       fullPath: '/'
-      preLoaderRoute: typeof AuthenticatedRouteImport
+      preLoaderRoute: typeof AuthenticatedBrowseRouteImport
+      parentRoute: typeof AuthenticatedRoute
+    }
+    '/_authenticated/settings': {
+      id: '/_authenticated/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof AuthenticatedSettingsRouteImport
+      parentRoute: typeof AuthenticatedRoute
+    }
+    '/invite/$token': {
+      id: '/invite/$token'
+      path: '/invite/$token'
+      fullPath: '/invite/$token'
+      preLoaderRoute: typeof InviteTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/onboarding/': {
@@ -354,32 +375,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OnboardingIndexRouteImport
       parentRoute: typeof OnboardingRoute
     }
-    '/onboarding/step5': {
-      id: '/onboarding/step5'
-      path: '/step5'
-      fullPath: '/onboarding/step5'
-      preLoaderRoute: typeof OnboardingStep5RouteImport
-      parentRoute: typeof OnboardingRoute
-    }
-    '/onboarding/step4': {
-      id: '/onboarding/step4'
-      path: '/step4'
-      fullPath: '/onboarding/step4'
-      preLoaderRoute: typeof OnboardingStep4RouteImport
-      parentRoute: typeof OnboardingRoute
-    }
-    '/onboarding/step3': {
-      id: '/onboarding/step3'
-      path: '/step3'
-      fullPath: '/onboarding/step3'
-      preLoaderRoute: typeof OnboardingStep3RouteImport
-      parentRoute: typeof OnboardingRoute
-    }
-    '/onboarding/step2': {
-      id: '/onboarding/step2'
-      path: '/step2'
-      fullPath: '/onboarding/step2'
-      preLoaderRoute: typeof OnboardingStep2RouteImport
+    '/onboarding/complete': {
+      id: '/onboarding/complete'
+      path: '/complete'
+      fullPath: '/onboarding/complete'
+      preLoaderRoute: typeof OnboardingCompleteRouteImport
       parentRoute: typeof OnboardingRoute
     }
     '/onboarding/step1': {
@@ -389,32 +389,53 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OnboardingStep1RouteImport
       parentRoute: typeof OnboardingRoute
     }
-    '/onboarding/complete': {
-      id: '/onboarding/complete'
-      path: '/complete'
-      fullPath: '/onboarding/complete'
-      preLoaderRoute: typeof OnboardingCompleteRouteImport
+    '/onboarding/step2': {
+      id: '/onboarding/step2'
+      path: '/step2'
+      fullPath: '/onboarding/step2'
+      preLoaderRoute: typeof OnboardingStep2RouteImport
       parentRoute: typeof OnboardingRoute
     }
-    '/invite/$token': {
-      id: '/invite/$token'
-      path: '/invite/$token'
-      fullPath: '/invite/$token'
-      preLoaderRoute: typeof InviteTokenRouteImport
-      parentRoute: typeof rootRouteImport
+    '/onboarding/step3': {
+      id: '/onboarding/step3'
+      path: '/step3'
+      fullPath: '/onboarding/step3'
+      preLoaderRoute: typeof OnboardingStep3RouteImport
+      parentRoute: typeof OnboardingRoute
     }
-    '/_authenticated/settings': {
-      id: '/_authenticated/settings'
-      path: '/settings'
-      fullPath: '/settings'
-      preLoaderRoute: typeof AuthenticatedSettingsRouteImport
-      parentRoute: typeof AuthenticatedRoute
+    '/onboarding/step4': {
+      id: '/onboarding/step4'
+      path: '/step4'
+      fullPath: '/onboarding/step4'
+      preLoaderRoute: typeof OnboardingStep4RouteImport
+      parentRoute: typeof OnboardingRoute
     }
-    '/_authenticated/_browse': {
-      id: '/_authenticated/_browse'
-      path: ''
+    '/onboarding/step5': {
+      id: '/onboarding/step5'
+      path: '/step5'
+      fullPath: '/onboarding/step5'
+      preLoaderRoute: typeof OnboardingStep5RouteImport
+      parentRoute: typeof OnboardingRoute
+    }
+    '/_authenticated/_browse/': {
+      id: '/_authenticated/_browse/'
+      path: '/'
       fullPath: '/'
-      preLoaderRoute: typeof AuthenticatedBrowseRouteImport
+      preLoaderRoute: typeof AuthenticatedBrowseIndexRouteImport
+      parentRoute: typeof AuthenticatedBrowseRoute
+    }
+    '/_authenticated/_browse/map': {
+      id: '/_authenticated/_browse/map'
+      path: '/map'
+      fullPath: '/map'
+      preLoaderRoute: typeof AuthenticatedBrowseMapRouteImport
+      parentRoute: typeof AuthenticatedBrowseRoute
+    }
+    '/_authenticated/photo/$id': {
+      id: '/_authenticated/photo/$id'
+      path: '/photo/$id'
+      fullPath: '/photo/$id'
+      preLoaderRoute: typeof AuthenticatedPhotoIdRouteImport
       parentRoute: typeof AuthenticatedRoute
     }
     '/_authenticated/settings/': {
@@ -424,20 +445,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedSettingsIndexRouteImport
       parentRoute: typeof AuthenticatedSettingsRoute
     }
-    '/_authenticated/_browse/': {
-      id: '/_authenticated/_browse/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof AuthenticatedBrowseIndexRouteImport
-      parentRoute: typeof AuthenticatedBrowseRoute
-    }
-    '/_authenticated/settings/users': {
-      id: '/_authenticated/settings/users'
-      path: '/users'
-      fullPath: '/settings/users'
-      preLoaderRoute: typeof AuthenticatedSettingsUsersRouteImport
-      parentRoute: typeof AuthenticatedSettingsRoute
-    }
     '/_authenticated/settings/account': {
       id: '/_authenticated/settings/account'
       path: '/account'
@@ -445,25 +452,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedSettingsAccountRouteImport
       parentRoute: typeof AuthenticatedSettingsRoute
     }
-    '/_authenticated/photo/$id': {
-      id: '/_authenticated/photo/$id'
-      path: '/photo/$id'
-      fullPath: '/photo/$id'
-      preLoaderRoute: typeof AuthenticatedPhotoIdRouteImport
-      parentRoute: typeof AuthenticatedRoute
-    }
-    '/_authenticated/_browse/map': {
-      id: '/_authenticated/_browse/map'
-      path: '/map'
-      fullPath: '/map'
-      preLoaderRoute: typeof AuthenticatedBrowseMapRouteImport
-      parentRoute: typeof AuthenticatedBrowseRoute
-    }
-    '/_authenticated/settings/libraries/': {
-      id: '/_authenticated/settings/libraries/'
-      path: '/libraries'
-      fullPath: '/settings/libraries/'
-      preLoaderRoute: typeof AuthenticatedSettingsLibrariesIndexRouteImport
+    '/_authenticated/settings/users': {
+      id: '/_authenticated/settings/users'
+      path: '/users'
+      fullPath: '/settings/users'
+      preLoaderRoute: typeof AuthenticatedSettingsUsersRouteImport
       parentRoute: typeof AuthenticatedSettingsRoute
     }
     '/_authenticated/_browse/albums/': {
@@ -473,19 +466,26 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedBrowseAlbumsIndexRouteImport
       parentRoute: typeof AuthenticatedBrowseRoute
     }
-    '/_authenticated/settings/libraries/$libraryId': {
-      id: '/_authenticated/settings/libraries/$libraryId'
-      path: '/libraries/$libraryId'
-      fullPath: '/settings/libraries/$libraryId'
-      preLoaderRoute: typeof AuthenticatedSettingsLibrariesLibraryIdRouteImport
-      parentRoute: typeof AuthenticatedSettingsRoute
-    }
     '/_authenticated/_browse/albums/$albumId': {
       id: '/_authenticated/_browse/albums/$albumId'
       path: '/albums/$albumId'
       fullPath: '/albums/$albumId'
       preLoaderRoute: typeof AuthenticatedBrowseAlbumsAlbumIdRouteImport
       parentRoute: typeof AuthenticatedBrowseRoute
+    }
+    '/_authenticated/settings/libraries/': {
+      id: '/_authenticated/settings/libraries/'
+      path: '/libraries'
+      fullPath: '/settings/libraries/'
+      preLoaderRoute: typeof AuthenticatedSettingsLibrariesIndexRouteImport
+      parentRoute: typeof AuthenticatedSettingsRoute
+    }
+    '/_authenticated/settings/libraries/$libraryId': {
+      id: '/_authenticated/settings/libraries/$libraryId'
+      path: '/libraries/$libraryId'
+      fullPath: '/settings/libraries/$libraryId'
+      preLoaderRoute: typeof AuthenticatedSettingsLibrariesLibraryIdRouteImport
+      parentRoute: typeof AuthenticatedSettingsRoute
     }
   }
 }
