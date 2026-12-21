@@ -810,6 +810,14 @@ class Query(graphene.ObjectType):
     def resolve_photo_file_metadata(self, info, **kwargs):
         """Return metadata for photofile."""
         photo_file = PhotoFile.objects.for_user(info.context.user).filter(id=kwargs.get('photo_file_id'))
+        if photo_file and photo_file[0].is_remote:
+            # exiftool needs the file: only answer if the original is already
+            # on this machine (spooled, or fetched for a download)
+            from photonix.storage.library import cached_original
+            local_path = cached_original(photo_file[0])
+            if local_path:
+                return {'data': PhotoMetadata(local_path).get_all(), 'ok': True}
+            return {'ok': False}
         if photo_file and os.path.exists(photo_file[0].path):
             metadata = PhotoMetadata(photo_file[0].path)
             return {

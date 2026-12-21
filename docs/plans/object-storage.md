@@ -79,7 +79,7 @@ silently implement something else.
   is likely blocked by `PROTECT` (fails safe; not changed).
 - 2026-12-21 — M3: remote ingest (`photonix/storage/library.py`, `storage_processor`,
   `record_remote_photo`, remote `import_photos` with `--delete-after-import`, raw/derivative
-  tasks, spool sweep) — commit COMMIT_M3. Implemented on Sonnet (founder instruction) despite
+  tasks, spool sweep) — commit `a4ac0281`. Implemented on Sonnet (founder instruction) despite
   `Model: session`; four lenses and four confirmation rounds, each of which found another way a
   source could be deleted, now all closed. Live check on `epix-photonix-dev`, re-run on the final code:
   10 files (7 JPEG, 3 DNG) → 10 rows `V`, 0 failed tasks, source folder empty, 40 objects, prefix then emptied.
@@ -108,6 +108,30 @@ silently implement something else.
   >128 MiB stays `U`); add a B2 lifecycle rule aborting incomplete multipart uploads (M8/M9);
   M10's import staging must sit outside `SCRATCH_DIR`. When two libraries import one path, the
   file goes once both rows are swept-ready if either asked for deletion (tested).
+- 2026-12-21 — M4: read paths — `analysis_source` for every classifier (incl. CLIP, faces,
+  the `photonix-ml` sidecar), remote `get_thumbnail`, `derivative_fetch` and remote downloads
+  behind nginx `X-Accel-Redirect`, remote `photoFileMetadata`, cache pruning in `housekeeping` —
+  commit COMMIT_M4. Four lenses plus two confirmation rounds. Deviations and additions: the
+  3840 working copy carries no EXIF (it's served unauthenticated), so for a derivative source
+  rotation comes from `exif_rotation + user_rotation` and the location/event classifiers read
+  `Photo.latitude/longitude/taken_at` from the DB (event keeps existing tags when there's no
+  date); fetches stage in `.fetch-*` beside their destination (the sidecar has no scratch) and
+  are hashed before the atomic rename; web requests never fetch an original — a thumbnail with
+  no stored derivative queues `generate_thumbnails` and 404s, and an uncached download queues
+  a `fetch_original` task (run by `storage_processor`) and answers 202 with an auto-refreshing
+  "Preparing your download…" page (errors are a generic 503); B2 outages can't starve gunicorn:
+  a separate read client (5 s connect, 20 s read, 3 attempts), a 15 s fetch-lock wait, a 60 s
+  per-key negative cache and a 60 s per-location breaker; `X-Accel-Redirect` only when the file's
+  realpath sits under the nginx alias, otherwise Django streams it; pruning exits early with no
+  remote rows, is isolated from the rest of housekeeping, streams its scan, and also clears
+  `.fetch-*`/`fetch-*` leftovers older than 1 h; analysis pins its source with a hard link so the
+  sweep can't pull it mid-run; regeneration converts raws into a private temp file, deletes
+  originals it fetched itself, and works by resetting `derivatives_stored_version` to 0;
+  transient storage errors delay classification tasks 300 s instead of failing them. Known
+  limits: mirrored EXIF orientations (2/4/5/7) aren't flipped on the derivative path (pre-existing
+  `exif_rotation` mapping); an undated file's import-time `taken_at` can't be told from a real
+  date; a failed download fetch is retried on the next visit, not on a timer; deep-zoom tiles of
+  swept files are M5 (`tile_source`).
 
 ---
 
@@ -669,7 +693,7 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 ### M4 — Read paths: analysis, thumbnails, downloads, cache
 
-- [ ] `analysis_source` used by `classifiers/runners.py:54-61` and `classifiers/face/model.py:293`
+- [x] `analysis_source` used by `classifiers/runners.py:54-61` and `classifiers/face/model.py:293`
       (and whatever `ml-improvement` added that reads `base_image_path`, including CLIP); local
       files keep the exact path they get today. A spool or scratch path is used only if it
       exists on this machine, so the optional `photonix-ml` sidecar container (README "Running
@@ -677,13 +701,13 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
       scratch volume, falls back to fetching the 3840 copy with its own cache. Add a test that
       runs a classifier with `SCRATCH_DIR` and the cache pointed at empty directories while
       `spool_path` is set.
-- [ ] `get_thumbnail` (`thumbnails.py:63`) for remote files: cache hit, else
+- [x] `get_thumbnail` (`thumbnails.py:63`) for remote files: cache hit, else
       `ensure_derivative_local`, else regenerate from the source named in §4.3.
-- [ ] Thumbnail fallback and download per §4.5: the fetch view, `photo_download`, both nginx
+- [x] Thumbnail fallback and download per §4.5: the fetch view, `photo_download`, both nginx
       configs, the `ENV=test` stand-in, and `Photo.download_url`.
-- [ ] `photoFileMetadata` behaviour for remote files per §4.5.
-- [ ] Cache pruning in `housekeeping` per §4.5.
-- [ ] Tests in `tests/test_storage_serving.py`: with the cache directory emptied, a thumbnail
+- [x] `photoFileMetadata` behaviour for remote files per §4.5.
+- [x] Cache pruning in `housekeeping` per §4.5.
+- [x] Tests in `tests/test_storage_serving.py`: with the cache directory emptied, a thumbnail
       URL for a remote photo returns the JPEG and re-creates the cache file; two concurrent
       requests fetch the object once; download returns bytes identical to the imported file
       with the original file name; pruning removes old remote files, never a local library's

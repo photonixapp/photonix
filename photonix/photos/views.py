@@ -1,16 +1,52 @@
 import hashlib
 import math
 import os
+import re
 from pathlib import Path
 from urllib.parse import quote
 
 from django.conf import settings
 from django.http import HttpResponse, HttpResponseNotFound, HttpResponseRedirect, FileResponse
+from django.utils.http import content_disposition_header
 from django.shortcuts import get_object_or_404
 from PIL import Image, ImageFile
 
 from photonix.photos.utils.thumbnails import get_thumbnail
-from photonix.photos.models import Library, Photo
+from photonix.photos.models import Library, Photo, PhotoFile
+from photonix.storage.library import OriginalNotLocal, StorageError
+
+
+# Where nginx's internal locations point (system/nginx_*.conf). X-Accel-Redirect
+# is only used when the directory the app writes to is that very directory
+NGINX_CACHE_ALIAS = '/data/cache'
+NGINX_ORIGINALS_ALIAS = '/data/scratch/originals'
+
+
+def _accel_path(real_path, alias_dir, url_prefix):
+    """The X-Accel-Redirect URL for a file, or None if nginx's alias for
+    `url_prefix` is not the directory the file is really in."""
+    real_path = os.path.realpath(real_path)
+    alias_real = os.path.realpath(alias_dir)
+    if os.path.commonpath([real_path, alias_real]) != alias_real:
+        return None
+    relative = os.path.relpath(real_path, alias_real)
+    # What nginx will open must be this file, whatever symlinks are involved
+    if os.path.realpath(os.path.join(alias_dir, relative)) != real_path:
+        return None
+    return url_prefix + quote(relative)
+
+
+def _queue_regeneration_for(photo_file_id, photo_id):
+    from photonix.storage.library import queue_regeneration
+
+    photo_file = None
+    if photo_file_id:
+        photo_file = PhotoFile.objects.select_related('photo__library').filter(id=photo_file_id).first()
+    elif photo_id:
+        photo = Photo.objects.filter(id=photo_id).first()
+        photo_file = photo.base_file if photo else None
+    if photo_file is not None and photo_file.is_remote:
+        queue_regeneration(photo_file)
 
 
 def thumbnailer(request, type, id, width, height, crop, quality):
@@ -36,7 +72,15 @@ def thumbnailer(request, type, id, width, height, crop, quality):
     elif type == 'photofile':
         photo_file_id = id
 
-    path = get_thumbnail(photo_file=photo_file_id, photo=photo_id, width=width, height=height, crop=crop, quality=quality, return_type='url', force_accurate=force_accurate)
+    try:
+        # Never fetch an original inside a web request: if the bucket has no
+        # derivative and no source is on this machine, remake it in a task
+        path = get_thumbnail(photo_file=photo_file_id, photo=photo_id, width=width, height=height, crop=crop, quality=quality, return_type='url', force_accurate=force_accurate, allow_original_fetch=False)
+    except OriginalNotLocal:
+        _queue_regeneration_for(photo_file_id, photo_id)
+        return HttpResponseNotFound('Thumbnail not available yet')
+    except StorageError:
+        return HttpResponseNotFound('Thumbnail not available')
     response = HttpResponseRedirect(path)
     # Cache the redirect for 7 days - thumbnail URLs are immutable (based on photo ID)
     response['Cache-Control'] = 'public, max-age=604800, immutable'
@@ -49,6 +93,8 @@ def photo_download(request, photo_id):
     # internal X-Accel-Redirect so large originals don't stream through the app.
     photo = get_object_or_404(Photo, id=photo_id)
     base_file = photo.base_file
+    if base_file and base_file.is_remote:
+        return remote_download(base_file)
     if not base_file or not str(base_file.path).startswith('/data'):
         return HttpResponseNotFound('Photo not available for download')
     real_path = str(base_file.path)
@@ -66,9 +112,125 @@ def photo_download(request, photo_id):
     return response
 
 
+PREPARING_PAGE = (
+    '<!doctype html><html><head><meta charset="utf-8">'
+    '<meta http-equiv="refresh" content="3">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    '<title>Preparing your download</title>'
+    '<style>body{font-family:system-ui,sans-serif;display:flex;align-items:center;'
+    'justify-content:center;min-height:100vh;margin:0;color:#333}</style></head>'
+    '<body><p>Preparing your download&hellip;</p></body></html>'
+)
+UNAVAILABLE_MESSAGE = 'The original is not available right now. Please try again in a few minutes.'
+
+
+def remote_download(photo_file):
+    """Serve the original of a file kept in object storage.
+
+    An original can be gigabytes and the provider can be slow, so it is never
+    fetched inside the request. If it is on this machine already (spooled
+    during import, or fetched earlier) it is sent; otherwise a fetch_original
+    task is queued for the storage processor and the answer is a small page
+    that reloads itself until the file is ready.
+    """
+    from photonix.storage.library import request_original
+
+    if photo_file.storage_state != 'V' and not (photo_file.spool_path and os.path.isfile(photo_file.spool_path)):
+        return HttpResponseNotFound('Photo not available for download')
+    try:
+        local_path, state = request_original(photo_file)
+    except Exception:
+        return _download_unavailable()
+    if state == 'failed':
+        return _download_unavailable()
+    if local_path is None:
+        response = HttpResponse(PREPARING_PAGE, status=202, content_type='text/html; charset=utf-8')
+        response['Retry-After'] = '3'
+        response['Cache-Control'] = 'no-store'
+        return response
+
+    filename = os.path.basename(str(photo_file.path))
+    accel = None
+    if os.environ.get('ENV') != 'test':
+        accel = _accel_path(local_path, NGINX_ORIGINALS_ALIAS, '/_scratch/originals/')
+    if accel is None:
+        # No nginx in the test harness; a spool file, or a scratch directory
+        # nginx doesn't alias, is not under an internal location either, so
+        # stream the file from the app
+        response = FileResponse(open(local_path, 'rb'), as_attachment=True, filename=filename)
+        response['Cache-Control'] = 'no-store'
+        return response
+    response = HttpResponse(content_type='')
+    response['X-Accel-Redirect'] = accel
+    response['Content-Disposition'] = content_disposition_header(True, filename)
+    return response
+
+
+def _download_unavailable():
+    response = HttpResponse(UNAVAILABLE_MESSAGE, status=503, content_type='text/plain; charset=utf-8')
+    response['Retry-After'] = '60'
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+def remote_derivative_path(size_name, photo_file_id):
+    """Fetch a remote file's derivative into the cache; its path or None.
+
+    None for a derivative the bucket doesn't have too (a task is queued to
+    remake it) and for any trouble reaching the bucket (nothing is queued, and
+    the object isn't retried for a minute).
+    """
+    from photonix.storage.library import derivative_size, ensure_derivative_local, queue_regeneration
+
+    try:
+        dimensions, crop, quality = size_name.split('_')
+        width, height = (int(n) for n in dimensions.split('x'))
+        size = derivative_size(width, height, crop, int(quality.lstrip('q')))
+    except ValueError:
+        return None
+    if size is None:
+        return None
+    photo_file = PhotoFile.objects.select_related('photo__library').filter(id=photo_file_id).first()
+    if photo_file is None or not photo_file.is_remote:
+        return None
+    try:
+        path = ensure_derivative_local(photo_file, size)
+    except Exception:
+        return None
+    if path is None and photo_file.storage_state == 'V':
+        try:
+            queue_regeneration(photo_file)
+        except Exception:
+            pass
+    return path
+
+
+def derivative_fetch(request, size_name, photo_file_id):
+    # nginx falls back here when a derivative isn't in the cache. Fetch and
+    # decrypt it, then have nginx send the cached file from an internal alias.
+    path = remote_derivative_path(size_name, photo_file_id)
+    if not path:
+        return HttpResponseNotFound('No such thumbnail')
+    accel = _accel_path(path, NGINX_CACHE_ALIAS, '/_cache/')
+    if accel is None:
+        # nginx's alias isn't where this cache lives: send the file ourselves
+        response = FileResponse(open(path, 'rb'), content_type='image/jpeg')
+    else:
+        response = HttpResponse(content_type='')
+        response['X-Accel-Redirect'] = accel
+    response['Cache-Control'] = 'public, max-age=604800, immutable'
+    return response
+
+
 def dummy_thumbnail_response(request, path):
     # Only used during testing to return thumbnail images. Everywhere else, Nginx handles these requests.
+    match = re.match(r'photofile/([0-9]+x[0-9]+_(?:cover|contain)_q[0-9]+)/([0-9a-f-]{36})\.jpg$', path)
+    if match:
+        # Stand-in for nginx's fall back to the fetch view on a cache miss
+        remote_derivative_path(*match.groups())
     path = str(Path(settings.THUMBNAIL_ROOT) / path)
+    if not os.path.isfile(path):
+        return HttpResponseNotFound('No such thumbnail')
     with open(path, 'rb') as f:
         return HttpResponse(f.read(), content_type='image/jpeg')
 

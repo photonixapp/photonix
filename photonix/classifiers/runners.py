@@ -52,10 +52,21 @@ def get_photo_by_any_type(photo_id, model=None):
     return is_photo_instance and photo or None
 
 
-def results_for_model_on_photo(model, photo_id):
+def results_for_model_on_photo(model, photo_id, source_path=None):
+    """Run model on a photo. source_path, when given, is the image the caller
+    already resolved with analysis_source (so it isn't resolved twice)."""
     photo = get_photo_by_any_type(photo_id, model)
-    if photo:
-        results = model.predict(photo.base_image_path, photo_file=photo.base_file)
+    if photo and getattr(model, 'metadata_from_database', False) and photo.base_file.is_remote:
+        # Location and event read GPS and date from the database (taken from
+        # the original at ingest), so no image is needed or fetched
+        results = model.predict(None, photo_file=photo.base_file)
+    elif photo and source_path:
+        results = model.predict(source_path, photo_file=photo.base_file)
+    elif photo:
+        from photonix.storage.library import analysis_source
+
+        with analysis_source(photo.base_file) as path:
+            results = model.predict(path, photo_file=photo.base_file)
     else:
         results = model.predict(photo_id)
     return photo, results

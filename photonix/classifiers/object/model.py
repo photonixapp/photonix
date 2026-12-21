@@ -279,7 +279,7 @@ class ObjectModel(BaseModel):
         # Apply rotation: EXIF + user rotation if photo_file provided
         if photo_file is not None:
             from photonix.photos.utils.rotation import apply_photo_rotation
-            image = apply_photo_rotation(image, photo_file)
+            image = apply_photo_rotation(image, photo_file, source=image_file)
         else:
             # Fallback: just apply EXIF orientation correction
             image = PILImageOps.exif_transpose(image)

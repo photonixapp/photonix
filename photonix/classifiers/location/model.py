@@ -26,6 +26,9 @@ class LocationModel(BaseModel):
     version = 20260719
     approx_ram_mb = 100
     max_num_workers = 4
+    # For a file in object storage the position comes from the database (read
+    # from the original's EXIF at ingest); the derivative has no EXIF
+    metadata_from_database = True
 
     def __init__(self, model_dir=None, world_file=WORLD_FILE, cities_file=CITIES_FILE, lock_name=None):
         super().__init__(model_dir=model_dir)
@@ -55,6 +58,16 @@ class LocationModel(BaseModel):
 
     def predict(self, image_file=None, location=None, photo_file=None):
         self._ensure_loaded()  # Lazy load on first use
+
+        if not location and photo_file is not None and photo_file.is_remote:
+            photo = photo_file.photo
+            if photo.latitude is not None and photo.longitude is not None:
+                location = (float(photo.latitude), float(photo.longitude))
+            else:
+                return {
+                    'country': None,
+                    'city': None,
+                }
 
         if location:
             lon, lat = location

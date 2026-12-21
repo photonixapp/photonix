@@ -25,6 +25,9 @@ COPY_CHUNK_SIZE = 1024 * 1024
 DEFAULT_PART_SIZE = 64 * 1024 * 1024
 MAX_PARTS = 10000
 S3_MIN_PART_SIZE = 5 * 1024 * 1024
+READ_CONNECT_TIMEOUT = 5
+READ_READ_TIMEOUT = 20
+READ_MAX_RETRIES = 2
 
 
 class ObjectNotFound(Exception):
@@ -203,23 +206,35 @@ class S3Backend:
         self.prefix = normalise_prefix(prefix)
         self.multipart_threshold = multipart_threshold or settings.STORAGE_MULTIPART_THRESHOLD
         self.part_size = part_size
+        read_client = None
         if client is None:
-            config = Config(
-                s3={'addressing_style': addressing_style or 'auto'},
-                request_checksum_calculation=checksum_mode or 'when_required',
-                response_checksum_validation=checksum_mode or 'when_required',
-                retries={'mode': 'standard'},
-            )
-            # Sessions are not thread-safe but the client they make is
-            client = boto3.session.Session().client(
-                's3',
-                endpoint_url=endpoint_url or None,
-                region_name=region or None,
-                aws_access_key_id=access_key_id or None,
-                aws_secret_access_key=secret_access_key or None,
-                config=config,
-            )
+            def make_client(**timeouts):
+                config = Config(
+                    s3={'addressing_style': addressing_style or 'auto'},
+                    request_checksum_calculation=checksum_mode or 'when_required',
+                    response_checksum_validation=checksum_mode or 'when_required',
+                    **timeouts,
+                )
+                # Sessions are not thread-safe but the client they make is
+                return boto3.session.Session().client(
+                    's3',
+                    endpoint_url=endpoint_url or None,
+                    region_name=region or None,
+                    aws_access_key_id=access_key_id or None,
+                    aws_secret_access_key=secret_access_key or None,
+                    config=config,
+                )
+
+            # Writes (including 64 MiB multipart parts) get the generous
+            # default timeouts and standard retries. Reads can sit in a web
+            # request, so a provider outage must fail fast: connect and read
+            # timeouts of a few seconds and at most two retries
+            client = make_client(retries={'mode': 'standard'}, connect_timeout=10, read_timeout=120)
+            read_client = make_client(
+                retries={'mode': 'standard', 'max_attempts': READ_MAX_RETRIES},
+                connect_timeout=READ_CONNECT_TIMEOUT, read_timeout=READ_READ_TIMEOUT)
         self.client = client
+        self.read_client = read_client or client
 
     @classmethod
     def from_location(cls, location):
@@ -294,7 +309,7 @@ class S3Backend:
 
         full_key = self._full_key(key)
         try:
-            response = self.client.get_object(Bucket=self.bucket, Key=full_key)
+            response = self.read_client.get_object(Bucket=self.bucket, Key=full_key)
         except ClientError as e:
             if _is_not_found(e):
                 raise ObjectNotFound(key) from e
@@ -318,7 +333,7 @@ class S3Backend:
         from botocore.exceptions import ClientError
 
         try:
-            response = self.client.head_object(Bucket=self.bucket, Key=self._full_key(key))
+            response = self.read_client.head_object(Bucket=self.bucket, Key=self._full_key(key))
         except ClientError as e:
             if _is_not_found(e):
                 # HeadObject answers a bare 404 for a missing bucket too
@@ -332,7 +347,7 @@ class S3Backend:
         from botocore.exceptions import ClientError
 
         try:
-            self.client.head_bucket(Bucket=self.bucket)
+            self.read_client.head_bucket(Bucket=self.bucket)
         except ClientError as e:
             raise BucketUnreachable(f'Bucket {self.bucket!r} is not reachable: {e}') from e
 
@@ -361,7 +376,7 @@ class S3Backend:
             )
 
     def list(self, prefix=''):
-        paginator = self.client.get_paginator('list_objects_v2')
+        paginator = self.read_client.get_paginator('list_objects_v2')
         for page in paginator.paginate(Bucket=self.bucket, Prefix=self.prefix + prefix):
             for item in page.get('Contents', []):
                 etag = item.get('ETag')

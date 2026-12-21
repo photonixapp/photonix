@@ -31,6 +31,16 @@ class Command(BaseCommand):
         except FileNotFoundError:  # In case thumbnail dir hasn't been created yet
             pass
 
+        # Keep the caches of remote files within their size limits
+        # (a failure here must not stop the rest of housekeeping)
+        try:
+            from photonix.storage.library import prune_caches
+            for name, (count, freed) in prune_caches().items():
+                if count:
+                    logger.info(f'Housekeeping: pruned {count} cached {name} ({freed} bytes)')
+        except Exception:
+            logger.exception('Housekeeping: pruning the remote file caches failed')
+
         # Regenerate any outdated thumbnails
         photos = Photo.objects.filter(thumbnailed_version__lt=THUMBNAILER_VERSION)
         if photos.count():

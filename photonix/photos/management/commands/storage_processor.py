@@ -7,7 +7,8 @@ from django.core.management.base import BaseCommand
 
 from photonix.photos.models import Task
 from photonix.photos.utils.tasks import requeue_stuck_tasks, worker_count
-from photonix.storage.library import process_store_original_task, remove_stale_staging_dirs, sweep_spool
+from photonix.storage.library import (process_fetch_original_task, process_store_original_task,
+                                      remove_stale_staging_dirs, sweep_spool)
 from photonix.web.utils import logger
 
 
@@ -15,6 +16,12 @@ from photonix.web.utils import logger
 # retried after an hour rather than the 24 hours other task types wait. A
 # started upload may just be a long transfer, so it keeps the default 24 hours
 STORE_ORIGINAL_REQUEUE_HOURS = 1
+
+# fetch_original tasks are made when someone asks to download a file. A failed
+# one is run again by the next visit (see request_original), not on a timer;
+# one that was started long ago was lost with its worker
+FETCH_ORIGINAL_STUCK_HOURS = 2
+TASK_TYPES = ('store_original', 'fetch_original')
 
 q = queue.Queue()
 
@@ -29,9 +36,12 @@ def worker():
         # An unhandled exception here would kill the thread and, without
         # task_done(), leave the dispatch loop blocked on q.join() forever
         try:
-            process_store_original_task(task.subject_id, task)
+            if getattr(task, 'type', '') == 'fetch_original':
+                process_fetch_original_task(task.subject_id, task)
+            else:
+                process_store_original_task(task.subject_id, task)
         except Exception:
-            logger.error(f'Error storing original of photo file {task.subject_id}')
+            logger.error(f'Error handling {getattr(task, "type", "storage")} task of photo file {task.subject_id}')
             traceback.print_exc()
             try:
                 task.failed()
@@ -64,12 +74,17 @@ class Command(BaseCommand):
         try:
             while True:
                 requeue_stuck_tasks('store_original', failed_age_hours=STORE_ORIGINAL_REQUEUE_HOURS)
+                requeue_stuck_tasks('fetch_original', age_hours=FETCH_ORIGINAL_STUCK_HOURS,
+                                    failed_age_hours=24 * 365 * 100)
 
-                num_remaining = Task.objects.filter(type='store_original', status='P').count()
+                num_remaining = Task.objects.filter(type__in=TASK_TYPES, status='P').count()
                 if num_remaining:
                     logger.info(f'{num_remaining} tasks remaining for storing originals')
 
                 # Load 'Pending' tasks onto worker threads
+                # Downloads somebody is waiting for go first
+                for task in Task.objects.filter(type='fetch_original', status='P')[:64]:
+                    q.put(task)
                 for task in Task.objects.filter(type='store_original', status='P')[:64]:
                     q.put(task)
 

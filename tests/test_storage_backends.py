@@ -282,14 +282,14 @@ class _BrokenBody:
 
 
 def _stub_get_object(backend, body, content_length):
-    real = backend.client.get_object
+    real = backend.read_client.get_object
 
     def get_object(**kwargs):
         response = real(**kwargs)
         response['Body'] = body
         response['ContentLength'] = content_length
         return response
-    return mock.patch.object(backend.client, 'get_object', side_effect=get_object)
+    return mock.patch.object(backend.read_client, 'get_object', side_effect=get_object)
 
 
 @pytest.mark.parametrize('body,length', [
@@ -313,7 +313,7 @@ def test_missing_bucket_is_an_error_not_missing(aws, workdir):
     with pytest.raises((BucketUnreachable, ClientError)):
         backend.head('a')
     bare_404 = ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
-    with mock.patch.object(backend.client, 'head_object', side_effect=bare_404):
+    with mock.patch.object(backend.read_client, 'head_object', side_effect=bare_404):
         with pytest.raises(BucketUnreachable):
             backend.head('a')
     with pytest.raises(ClientError) as excinfo:
@@ -331,11 +331,11 @@ def test_missing_key_is_none_or_not_found(aws, workdir):
 def test_other_errors_are_not_missing(aws):
     backend = s3_backend()
     error = ClientError({'Error': {'Code': 'InternalError'}, 'ResponseMetadata': {'HTTPStatusCode': 500}}, 'HeadObject')
-    with mock.patch.object(backend.client, 'head_object', side_effect=error):
+    with mock.patch.object(backend.read_client, 'head_object', side_effect=error):
         with pytest.raises(ClientError):
             backend.head('a')
     error = ClientError({'Error': {'Code': 'AccessDenied'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'GetObject')
-    with mock.patch.object(backend.client, 'get_object', side_effect=error):
+    with mock.patch.object(backend.read_client, 'get_object', side_effect=error):
         with pytest.raises(ClientError):
             backend.get_to_file('a', '/nonexistent/out')
 

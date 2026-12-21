@@ -18,19 +18,23 @@ conversion that started before the upload finished) would otherwise write an
 old storage_state back.
 """
 
+import contextlib
 import hashlib
 import itertools
 import os
 import shutil
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from django.conf import settings
 from django.utils import timezone
+from redis_lock import Lock
 
+from photonix.photos.utils.redis import redis_connection
 from photonix.storage import crypto
-from photonix.storage.backends import get_backend
+from photonix.storage.backends import ObjectNotFound, get_backend
 from photonix.web.utils import logger
 
 
@@ -486,3 +490,653 @@ def _sweep_one(pf):
             pass
     _touch(PhotoFile.objects.filter(pk=pf.pk, storage_state='V', spool_path=pf.spool_path), spool_path='')
     return True
+
+
+# --- Read paths: fetch, cache, analysis source ------------------------------
+#
+# A remote file's derivatives are cached under THUMBNAIL_ROOT and its fetched
+# original under SCRATCH_DIR/originals. Both are disposable caches that
+# `prune_caches` trims; nothing here ever touches the bucket or a source file.
+
+STAGING_PREFIX_FETCH = 'fetch-'
+FETCH_PARTIAL_PREFIX = '.fetch-'
+FETCH_LOCK_SECONDS = 120
+# How long a request waits for another process fetching the same object
+FETCH_LOCK_TIMEOUT = 15
+# After a backend error for an object, requests for it fail fast for this long
+UNAVAILABLE_SECONDS = 60
+BREAKER_SECONDS = 60  # a backend-wide outage window per StorageLocation
+# Staging and partial files older than this are leftovers of a killed process
+LEFTOVER_SECONDS = 3600
+# A failed fetch_original task is run again by the next visit after this long
+FETCH_ORIGINAL_RETRY_SECONDS = 60
+
+
+class StorageUnavailable(StorageError):
+    """The bucket could not be reached for this object. Transient: callers
+    answer with a fallback now and try again later."""
+
+
+class OriginalNotLocal(StorageError):
+    """The original is not on this machine and the caller may not fetch it."""
+
+
+def originals_cache_dir():
+    return Path(settings.SCRATCH_DIR) / 'originals'
+
+
+def original_cache_path(photo_file):
+    """Where a fetched original lives. Keeps the extension (exiftool and dcraw
+    decide by it) and never the file name, which stays out of URLs."""
+    ext = os.path.splitext(photo_file.path)[1].lower()
+    return originals_cache_dir() / f'{photo_file.id}{ext}'
+
+
+def _fetch_lock(name):
+    # auto_renewal keeps the lock for a slow download but lets it lapse if the
+    # process is killed
+    return Lock(redis_connection, f'storage_fetch_{name}', expire=FETCH_LOCK_SECONDS, auto_renewal=True)
+
+
+def _unavailable_name(key):
+    return 'storage_unavailable_' + hashlib.sha1(key.encode()).hexdigest()
+
+
+def _check_available(key):
+    """Raise StorageUnavailable while `key` is in its negative-cache window."""
+    try:
+        down = redis_connection.exists(_unavailable_name(key))
+    except Exception:
+        return  # Redis trouble must not make every object look unavailable
+    if down:
+        raise StorageUnavailable(f'Storage recently failed for {key}; not retrying yet')
+
+
+def _mark_unavailable(key):
+    try:
+        redis_connection.set(_unavailable_name(key), '1', ex=UNAVAILABLE_SECONDS)
+    except Exception:
+        pass
+
+
+def _breaker_name(location):
+    return f'storage_breaker_{location.id}'
+
+
+def _check_breaker(location):
+    """Raise StorageUnavailable while `location` is in its outage window."""
+    try:
+        down = redis_connection.exists(_breaker_name(location))
+    except Exception:
+        return
+    if down:
+        raise StorageUnavailable('Storage location recently unreachable; not retrying yet')
+
+
+def _trip_breaker(location):
+    try:
+        redis_connection.set(_breaker_name(location), '1', ex=BREAKER_SECONDS)
+    except Exception:
+        pass
+
+
+def _is_outage(error):
+    """True for connection, timeout and 5xx-type backend errors; false for
+    per-object problems (403, malformed data)."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    if isinstance(error, ClientError):
+        status = error.response.get('ResponseMetadata', {}).get('HTTPStatusCode') or 0
+        code = error.response.get('Error', {}).get('Code', '')
+        return status >= 500 or code in ('SlowDown', 'RequestTimeout', 'RequestTimeTooSkewed')
+    return isinstance(error, (BotoCoreError, OSError))
+
+
+@contextlib.contextmanager
+def _guarded_fetch(key, location=None):
+    """Per-object fetch lock with a bounded wait and a negative cache.
+
+    Raises StorageUnavailable at once for a key that failed in the last
+    UNAVAILABLE_SECONDS, and if the lock isn't free within FETCH_LOCK_TIMEOUT.
+    A StorageUnavailable raised inside starts the negative-cache window.
+    """
+    _check_available(key)
+    if location is not None:
+        _check_breaker(location)
+    lock = _fetch_lock(key)
+    if not lock.acquire(timeout=FETCH_LOCK_TIMEOUT):
+        raise StorageUnavailable(f'Timed out waiting for another fetch of {key}')
+    try:
+        if location is not None:
+            _check_breaker(location)  # it may have tripped while we waited
+        yield
+    except StorageUnavailable:
+        _mark_unavailable(key)
+        raise
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            pass  # Expired while we held it: nothing left to release
+
+
+def _fetch_decrypt(backend, library, location, key, dest, expected_sha256=None):
+    """Download `key`, decrypt it and move the plaintext to `dest` atomically.
+
+    Everything is staged in a `.fetch-*` directory beside `dest` (so the final
+    rename is atomic, a reader never sees a partial file, and this works on a
+    machine whose SCRATCH_DIR is not writable, like the photonix-ml sidecar).
+    If `expected_sha256` is given the plaintext is hashed first and a mismatch
+    is never visible at `dest`. Raises ObjectNotFound if the object is gone
+    and StorageUnavailable for any other failure to read it.
+    """
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    workdir = tempfile.mkdtemp(dir=str(dest.parent), prefix=FETCH_PARTIAL_PREFIX)
+    try:
+        downloaded = os.path.join(workdir, 'object')
+        try:
+            backend.get_to_file(key, downloaded)
+        except (ObjectNotFound, StorageError):
+            raise
+        except Exception as e:
+            if _is_outage(e):
+                _trip_breaker(location)
+            raise StorageUnavailable(f'Could not read {key}: {type(e).__name__}') from e
+        if location.encrypted:
+            partial = os.path.join(workdir, 'plain')
+            try:
+                crypto.decrypt_file(downloaded, partial, library)
+            except crypto.AgeError as e:
+                raise StorageError(f'Object {key} does not decrypt: {e}') from e
+        else:
+            partial = downloaded
+        if expected_sha256 and sha256_file(partial) != expected_sha256:
+            raise StorageError(f'Object {key} does not match its recorded sha256')
+        os.replace(partial, dest)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def derivative_size(width, height, crop, quality):
+    for size in settings.THUMBNAIL_SIZES:
+        if (width, height, crop, quality) == tuple(size[:4]):
+            return tuple(size)
+    return None
+
+
+def ensure_derivative_local(photo_file, size):
+    """Path of the cached derivative, fetched and decrypted on a miss.
+
+    Returns None if the derivative does not exist in the bucket. Raises
+    StorageUnavailable if the bucket can't be reached (and for the next
+    UNAVAILABLE_SECONDS for this object). Concurrent callers for the same
+    object fetch it once (per-object Redis lock).
+    """
+    from photonix.photos.utils.thumbnails import get_thumbnail_path
+
+    width, height, crop, quality = size[:4]
+    path = get_thumbnail_path(photo_file.id, width, height, crop, quality)
+    if path.exists():
+        return str(path)
+    library = photo_file.photo.library
+    _, location = library_locations(library)
+    key = object_key(library.id, 'derived', photo_file.id, size, encrypted=location.encrypted)
+    with _guarded_fetch(key, location):
+        if path.exists():
+            return str(path)
+        try:
+            _fetch_decrypt(get_backend(location), library, location, key, path)
+        except ObjectNotFound:
+            return None
+    return str(path)
+
+
+def _spool_original(photo_file):
+    """The spooled original if it is on this machine and is the stored size."""
+    spool = photo_file.spool_path
+    if spool and os.path.isfile(spool) and os.path.getsize(spool) == photo_file.bytes:
+        return spool
+    return None
+
+
+def cached_original(photo_file):
+    """Path of the original if it is already on this machine, else None."""
+    cached = original_cache_path(photo_file)
+    if cached.is_file() and cached.stat().st_size == photo_file.bytes:
+        return str(cached)
+    return _spool_original(photo_file)
+
+
+def ensure_original_local(photo_file):
+    """Path of the original on local disk: the spool file or an earlier
+    fetch if there is one, else fetched from the bucket, decrypted and checked
+    against the recorded sha256 (before it appears in the cache).
+
+    Raises StorageError for a file that is not in the bucket (state S or U
+    with no spool left) or fails its checksum, and StorageUnavailable if the
+    bucket can't be reached. Never call this from a web request: an original
+    can be gigabytes; use `request_original`.
+    """
+    from photonix.photos.models import PhotoFile
+
+    existing = cached_original(photo_file)
+    if existing:
+        return existing
+    pf = PhotoFile.objects.select_related('photo__library').get(pk=photo_file.pk)
+    if pf.storage_state != 'V':
+        raise StorageError(f'Original of PhotoFile {pf.id} is not stored yet (state {pf.storage_state})')
+    library = pf.photo.library
+    location, _ = library_locations(library)
+    key = object_key(library.id, 'originals', pf.id, encrypted=location.encrypted)
+    dest = original_cache_path(pf)
+    with _guarded_fetch(key, location):
+        if cached_original(pf):
+            return cached_original(pf)
+        try:
+            _fetch_decrypt(get_backend(location), library, location, key, dest,
+                           expected_sha256=pf.sha256 or None)
+        except ObjectNotFound as e:
+            raise StorageError(f'Original of PhotoFile {pf.id} is missing from the bucket') from e
+    return str(dest)
+
+
+def process_fetch_original_task(photo_file_id, task):
+    """Fetch an original into scratch for a download (the web view queues this
+    rather than doing a possibly very large transfer inside a request)."""
+    from photonix.photos.models import PhotoFile
+
+    if not task.claim():
+        return  # Another processor replica claimed this task first
+    try:
+        photo_file = PhotoFile.objects.get(id=photo_file_id)
+    except PhotoFile.DoesNotExist:
+        task.failed(f'PhotoFile instance does not exist with id={photo_file_id}')
+        return
+    try:
+        ensure_original_local(photo_file)
+    except Exception as e:
+        task.failed(f'Fetching original of PhotoFile {photo_file_id} failed: {type(e).__name__}: {e}')
+        return
+    task.complete()
+
+
+def request_original(photo_file):
+    """Ask for the original of a verified remote file without waiting for it.
+
+    Returns (path, state): ('ready') when it is on this machine already,
+    otherwise None with 'pending' (a fetch_original task is queued or running;
+    asking again never queues a second one) or 'failed' (the last attempt
+    failed less than FETCH_ORIGINAL_RETRY_SECONDS ago; after that the next
+    call runs it again).
+    """
+    from datetime import timedelta
+    from photonix.photos.models import Task
+
+    path = cached_original(photo_file)
+    if path:
+        return path, 'ready'
+    task = (Task.objects.filter(type='fetch_original', subject_id=photo_file.id)
+            .order_by('-created_at').first())
+    if task is None:
+        try:
+            first = redis_connection.set(f'storage_fetch_original_queue_{photo_file.id}', '1', nx=True, ex=10)
+        except Exception:
+            first = True
+        if first:
+            Task(type='fetch_original', subject_id=photo_file.id,
+                 library=photo_file.photo.library).save()
+        return None, 'pending'
+    if task.status in ('P', 'S', 'D', 'M'):
+        return None, 'pending'
+    now = timezone.now()
+    if task.status == 'F' and task.finished_at and now - task.finished_at < timedelta(seconds=FETCH_ORIGINAL_RETRY_SECONDS):
+        return None, 'failed'
+    # Completed but the file was pruned since, or failed a while ago: run again
+    Task.objects.filter(pk=task.pk, status=task.status).update(
+        status='P', started_at=None, finished_at=None, updated_at=now)
+    return None, 'pending'
+
+
+def queue_regeneration(photo_file):
+    """Queue remaking a remote file's derivatives (from its original, in the
+    thumbnail processor) because one is missing from the bucket. Returns True
+    if a task was added; a pending or running one is never duplicated."""
+    from photonix.photos.models import PhotoFile, Task
+    from photonix.photos.utils.thumbnails import THUMBNAILER_VERSION
+
+    # generate_remote_derivatives skips a file whose derivatives are recorded
+    # as stored, so say they aren't
+    PhotoFile.objects.filter(pk=photo_file.pk, derivatives_stored_version=THUMBNAILER_VERSION).update(
+        derivatives_stored_version=0, updated_at=timezone.now())
+    if Task.objects.filter(type='generate_thumbnails', subject_id=photo_file.photo_id,
+                           status__in=['P', 'S']).exists():
+        return False
+    Task(type='generate_thumbnails', subject_id=photo_file.photo_id,
+         library=photo_file.photo.library).save()
+    return True
+
+
+def _is_raw(photo_file):
+    from photonix.photos.utils.raw import NON_RAW_MIMETYPES
+
+    return photo_file.mimetype not in NON_RAW_MIMETYPES
+
+
+@contextlib.contextmanager
+def regeneration_source(photo_file, allow_fetch=True):
+    """Yield a local, full-resolution JPEG-or-image path to make derivatives from.
+
+    The spool file or scratch raw JPEG if they exist, otherwise the original
+    fetched back from the bucket (a THUMBNAILER_VERSION bump on a swept
+    file), converted first if it is a raw. An original fetched here, and a raw
+    JPEG rebuilt from it, are removed afterwards; nothing that was already on
+    this machine is. The rebuilt raw JPEG is private to this call: the shared
+    scratch raw JPEG is only ever written by the raw processor.
+
+    With allow_fetch=False (web requests) raises OriginalNotLocal rather than
+    fetching.
+    """
+    if not photo_file.is_remote:
+        yield photo_file.base_image_path
+        return
+    raw = _is_raw(photo_file)
+    if raw:
+        raw_jpeg = photo_file.scratch_raw_path
+        if os.path.isfile(raw_jpeg):
+            yield raw_jpeg
+            return
+    else:
+        local = cached_original(photo_file)
+        if local:
+            yield local
+            return
+    if not allow_fetch:
+        raise OriginalNotLocal(f'The original of PhotoFile {photo_file.id} is not on this machine')
+
+    cached_before = cached_original(photo_file)
+    original = ensure_original_local(photo_file)
+    fetched_here = not cached_before and os.path.realpath(original).startswith(
+        os.path.realpath(originals_cache_dir()) + os.sep)
+    converted = None
+    try:
+        if not raw:
+            yield original
+            return
+        from photonix.photos.utils.raw import generate_jpeg
+
+        converted, *_ = generate_jpeg(original)
+        if not converted:
+            raise StorageError(f'Could not convert the raw original of PhotoFile {photo_file.id}')
+        yield str(converted)
+    finally:
+        if converted:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(converted)
+        if fetched_here:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(original)
+
+
+@contextlib.contextmanager
+def _pinned(path):
+    """Yield a path to read `path` through that survives the file being
+    unlinked meanwhile (the spool sweep removes it), or None if it is gone.
+
+    A second hard link in SCRATCH_DIR/tmp keeps the data alive. Where a link
+    can't be made (another filesystem, a read-only scratch) the path itself is
+    used, as it always was.
+    """
+    link = None
+    try:
+        base = Path(settings.SCRATCH_DIR) / 'tmp'
+        base.mkdir(parents=True, exist_ok=True)
+        link = base / f'{PIN_PREFIX}{uuid.uuid4().hex}{os.path.splitext(path)[1]}'
+        os.link(path, link)
+    except FileNotFoundError:
+        if not os.path.isfile(path):
+            yield None
+            return
+        link = None
+    except OSError:
+        link = None
+    try:
+        yield str(link) if link else (path if os.path.isfile(path) else None)
+    finally:
+        if link:
+            with contextlib.suppress(OSError):
+                os.unlink(link)
+
+
+def _local_analysis_file(photo_file):
+    if _is_raw(photo_file):
+        raw_jpeg = photo_file.scratch_raw_path
+        if os.path.isfile(raw_jpeg) and os.path.getsize(raw_jpeg) > 0:
+            return raw_jpeg
+        return None
+    return _spool_original(photo_file)
+
+
+@contextlib.contextmanager
+def analysis_source(photo_file):
+    """Yield a local path of an image to analyse.
+
+    Local files: `base_image_path`, exactly as before. Remote files: the
+    spool file (only if it is the stored size) or raw JPEG if it is on this
+    machine (the sweep removes them, and the photonix-ml sidecar never has
+    them), otherwise the 3840 working copy, fetched into this machine's own
+    cache.
+
+    A working copy is yielded as a DerivativePath: it has no EXIF, so callers
+    that rotate must use PhotoFile.exif_rotation (apply_photo_rotation does,
+    given the path). Raises StorageUnavailable if the bucket can't be reached.
+    """
+    from photonix.photos.utils.rotation import DerivativePath
+
+    if not photo_file.is_remote:
+        yield photo_file.base_image_path
+        return
+    local = _local_analysis_file(photo_file)
+    if local:
+        with _pinned(local) as readable:
+            if readable:
+                yield readable
+                return
+    size = derivative_size(3840, 3840, 'contain', 75)
+    path = ensure_derivative_local(photo_file, size) if size else None
+    if not path:
+        raise StorageError(f'No analysis source for PhotoFile {photo_file.id}: no local file and no working copy in the bucket')
+    yield DerivativePath(path)
+
+
+# --- Cache pruning ----------------------------------------------------------
+
+PRUNE_GRACE_SECONDS = 300
+PRUNE_BATCH = 500
+# Files considered per deletion pass; if that isn't enough to get under the
+# limit another pass scans again
+PRUNE_PASS_SIZE = 5000
+
+
+def _cache_files(root, depth):
+    """Yield (path, stat) for regular, non-hidden files exactly `depth`
+    directories below `root`, one directory entry at a time. Symlinks are
+    never followed or yielded."""
+    try:
+        iterator = os.scandir(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    with iterator:
+        for entry in iterator:
+            try:
+                if depth == 0:
+                    if entry.name.startswith('.') or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    yield entry.path, entry.stat(follow_symlinks=False)
+                elif entry.is_dir(follow_symlinks=False):
+                    yield from _cache_files(entry.path, depth - 1)
+            except FileNotFoundError:
+                continue
+
+
+def _remote_rows(batch):
+    from photonix.photos.models import PhotoFile
+
+    ids = {}
+    for path, st in batch:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        try:
+            ids[str(uuid.UUID(stem))] = None
+        except ValueError:
+            continue
+    states = {}
+    if ids:
+        for pk, state, version in PhotoFile.objects.filter(id__in=list(ids)).exclude(
+                storage_state='L').values_list('id', 'storage_state', 'derivatives_stored_version'):
+            states[str(pk)] = (state, version)
+    for path, st in batch:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        try:
+            key = str(uuid.UUID(stem))
+        except ValueError:
+            continue
+        if key in states:  # Otherwise a local library's file, or not one Photonix made for a row
+            yield path, st, states[key][0], states[key][1]
+
+
+def _scan_remote(root, depth):
+    """Stream (path, stat, state, derivatives_stored_version) for the files
+    under `root` that belong to a remote PhotoFile, looking rows up in
+    batches so no directory is held in memory."""
+    batch = []
+    for item in _cache_files(root, depth):
+        batch.append(item)
+        if len(batch) >= PRUNE_BATCH:
+            yield from _remote_rows(batch)
+            batch = []
+    if batch:
+        yield from _remote_rows(batch)
+
+
+def _prune_directory(root, depth, max_bytes, now):
+    """Trim one cache directory to max_bytes; returns (files removed, bytes freed).
+
+    Only files whose name (without extension) is the id of a remote PhotoFile
+    count towards the limit, so a local library's files are never touched.
+    Of those, only a verified file (V) whose derivatives are stored at the
+    current thumbnailer version may be deleted: S and U rows still need their
+    local data, and a file behind on derivatives_stored_version may be the
+    only current copy. Anything used in the last PRUNE_GRACE_SECONDS stays.
+
+    The directory is streamed, never listed whole: a first scan adds up the
+    size, then each pass deletes the oldest PRUNE_PASS_SIZE deletable files
+    (a heap, so memory stays bounded) and scans again if still over the limit.
+    """
+    import heapq
+    from photonix.photos.utils.thumbnails import THUMBNAILER_VERSION
+
+    root = os.path.realpath(root)
+    total = sum(st.st_size for _, st, _, _ in _scan_remote(root, depth))
+    removed = freed = 0
+    while total > max_bytes:
+        deletable = ((max(st.st_atime, st.st_mtime), path, st.st_size)
+                     for path, st, state, version in _scan_remote(root, depth)
+                     if state == 'V' and version >= THUMBNAILER_VERSION
+                     and now - max(st.st_atime, st.st_mtime) >= PRUNE_GRACE_SECONDS)
+        oldest = heapq.nsmallest(PRUNE_PASS_SIZE, deletable)
+        progress = False
+        for _, path, size in oldest:
+            if total <= max_bytes:
+                break
+            real = os.path.realpath(path)
+            if os.path.commonpath([real, root]) != root or os.path.islink(path):
+                continue
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                continue
+            total -= size
+            removed += 1
+            freed += size
+            progress = True
+        if not progress:
+            break
+    return removed, freed
+
+
+PIN_PREFIX = STAGING_PREFIX_FETCH + 'pin-'
+
+
+def _newest_time(st, pin=False):
+    # A hard-link pin shares its source's (maybe years old) mtime; creating
+    # the link set ctime, which is its real age.
+    return st.st_ctime if pin else st.st_mtime
+
+
+def _remove_old_leftovers(directory, now):
+    """Delete `.fetch-*` partials and `fetch-*` staging entries older than
+    LEFTOVER_SECONDS directly inside `directory`. Returns how many."""
+    removed = 0
+    try:
+        entries = list(os.scandir(directory))
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    for entry in entries:
+        if not (entry.name.startswith(FETCH_PARTIAL_PREFIX) or entry.name.startswith(STAGING_PREFIX_FETCH)):
+            continue
+        if entry.is_symlink():
+            continue
+        try:
+            newest = _newest_time(entry.stat(follow_symlinks=False), entry.name.startswith(PIN_PREFIX))
+            if entry.is_dir(follow_symlinks=False):
+                with os.scandir(entry.path) as children:
+                    for child in children:
+                        newest = max(newest, _newest_time(child.stat(follow_symlinks=False)))
+            if now - newest < LEFTOVER_SECONDS:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                os.unlink(entry.path)
+            removed += 1
+        except FileNotFoundError:
+            continue
+    return removed
+
+
+def prune_fetch_leftovers(now=None):
+    """Remove fetch partials and staging left by a killed process, only in the
+    two caches and the fetch staging directory."""
+    now = time.time() if now is None else now
+    directories = [originals_cache_dir(), Path(settings.SCRATCH_DIR) / 'tmp']
+    photofile_dir = Path(settings.THUMBNAIL_ROOT) / 'photofile'
+    try:
+        for entry in os.scandir(photofile_dir):
+            if entry.is_dir(follow_symlinks=False):
+                directories.append(Path(entry.path))
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return sum(_remove_old_leftovers(directory, now) for directory in directories)
+
+
+def prune_caches(now=None):
+    """Trim THUMBNAIL_ROOT/photofile and SCRATCH_DIR/originals to their limits.
+
+    Deletes only inside those two directories (and fetch leftovers in them and
+    in SCRATCH_DIR/tmp), and only files of verified remote PhotoFiles; see
+    _prune_directory. Returns immediately when no PhotoFile is remote, so a
+    local-only instance never scans its thumbnails. Returns {'derivatives':
+    (n, bytes), 'originals': (n, bytes), 'leftovers': (n, 0)}.
+    """
+    from photonix.photos.models import PhotoFile
+
+    now = time.time() if now is None else now
+    result = {'derivatives': (0, 0), 'originals': (0, 0), 'leftovers': (0, 0)}
+    if not PhotoFile.objects.exclude(storage_state='L').exists():
+        return result
+    result['leftovers'] = (prune_fetch_leftovers(now), 0)
+    result['derivatives'] = _prune_directory(
+        Path(settings.THUMBNAIL_ROOT) / 'photofile', 1, settings.DERIVATIVE_CACHE_MAX_BYTES, now)
+    result['originals'] = _prune_directory(
+        originals_cache_dir(), 0, settings.SCRATCH_ORIGINALS_MAX_BYTES, now)
+    return result
