@@ -157,7 +157,13 @@ remembered until the old copies are dealt with, so a re-run also copies anything
 running against the old location wrote after the switch. **Keep the old storage location (its record
 and working keys) until a `--delete-source` run has finished.** If it is gone or its keys fail, the
 command stops and names it; restore it, or run with `--abandon-old-location --yes` to forget it
-(nothing is deleted there, and its copies are then never moved to quarantine).
+(nothing is deleted there, and its copies are then never moved to quarantine). The same goes for remote
+to local: a `--to local:<dir>` run without `--delete-source` remembers the old location, and the old
+objects stay in the bucket until `--to local:<dir> --delete-source` (or `--to local --delete-source`)
+quarantines them. Keep the storage location until then. While they are remembered, a move of the
+library to object storage again is refused (finish with `--delete-source`, or forget them with
+`--abandon-old-location --yes`), as is a second `--to local:<dir>` while another move's old copies
+are still recorded.
 
 **`--delete-source` rules.** A source goes only when its copy is verified and durable, one file at a
 time:
@@ -178,7 +184,10 @@ time:
   back from the disk (not from memory) and its sha256 must equal the row's, both before the row is
   flipped and again just before the object is quarantined. A network share may still answer from its
   own client cache; for the strongest check run `storage_fsck` against the share after the move, or
-  verify with `sha256sum` from another machine before the delete run.
+  verify with `sha256sum` from another machine before the delete run. The delete-source run after a
+  plain restore (the library is already local and its old location is only remembered) does the same
+  check for every file again, and keeps the object of any file whose local copy is missing or
+  differs; the remembered location is forgotten only when every object has been quarantined.
 - remote to remote: the old objects are moved only when every file of the library is present at the
   new location (size, and the ETag when both are single-part objects, otherwise the object is
   downloaded and hashed once per run, then only HEADed) and no file is still in state S or U. If one is
@@ -197,7 +206,8 @@ Fix the cause and run it again.
 **Leftovers.** Raw files keep the converted JPEG that was made for them (local to remote seeds the
 remote conversion from it; remote to local converts again with the ordinary raw task). The old local
 directory stays as it is, including empty subdirectories. Remote to local leaves the manifests in
-the bucket. Staging directories (`.photonix-migrate-<library id>-*` and `.*.photonix-migrate-partial`
+the bucket, and without `--delete-source` also the old objects until the follow-up `--delete-source`
+run (the end-of-run note prints the command). Staging directories (`.photonix-migrate-<library id>-*` and `.*.photonix-migrate-partial`
 in the target, `migrate-*` in the scratch directory) from a killed run are removed by the next run
 or the housekeeping prune.
 
@@ -228,6 +238,21 @@ purging the quarantine. It exits 1 if any file failed. Libraries created with
 age -d -i library-key.txt /backup/copy/<library-id>/manifest/manifest-<timestamp>.jsonl.age | grep <name>
 age -d -i library-key.txt -o photo.jpg /backup/copy/<key from that line>
 ```
+
+## Environment variables
+
+All optional except the identity. Sizes are in bytes.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PHOTONIX_STORAGE_IDENTITY` | empty | Instance identity (`generate_storage_identity`). Required for any remote library; also set on `photonix-ml`. |
+| `SCRATCH_DIR` | `$DATA_DIR/scratch` (`/data/scratch`) | Transient originals and raw conversions for remote files. |
+| `SCRATCH_ORIGINALS_MAX_BYTES` | `5368709120` (5 GiB) | Cap on fetched originals kept in scratch. |
+| `DERIVATIVE_CACHE_MAX_BYTES` | `21474836480` (20 GiB) | Cap on the local derivative cache; pruned by housekeeping. |
+| `STORAGE_MULTIPART_THRESHOLD` | `134217728` (128 MiB) | Uploads above this size use multipart. |
+
+The `storage_processor` process (started by supervisord next to the other processors) uploads,
+verifies and sweeps files, and runs `fetch_original` tasks.
 
 ## Running classification in a separate container
 

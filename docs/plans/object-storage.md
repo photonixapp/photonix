@@ -187,7 +187,7 @@ silently implement something else.
   escape the restore dir; `import_photos --library` takes an id or a name. Known: `--deep` at 8 TB
   is a long run (resumable); derivatives are checked for presence, not size.
 - 2026-12-21 — M7: `migrate_library_storage` — local → remote, remote → local and remote → remote,
-  resumable, `--dry-run` with counts and bytes, `--delete-source` — commit `COMMIT_M7`. Four lenses
+  resumable, `--dry-run` with counts and bytes, `--delete-source` — commit `273aee3b`. Four lenses
   (C with two mutation runs, 60 then 27 mutants) plus four fix and confirmation rounds. Deviations,
   all toward never losing a photo: migration `0025` adds `PhotoFile.migration_source_path` and
   `migration_owned`, written in the same conditional update that flips a row to S, so a later
@@ -205,6 +205,31 @@ silently implement something else.
   the watcher's library-path check needs a path separator; `Photo.download_url` falls back to
   `/download/<id>/` outside every local library folder. Thumbnail generation for libraries that are
   half local, half remote fixed in `thumbnails.py`.
+  Walkthrough on `objstore-qa` with a 5-photo local library: dry-run, migrate to the dev bucket,
+  `--delete-source` (5 sources removed after verify), `storage_fsck --deep` exit 0, browsed (grid 5/5,
+  viewer, 5/5 downloads hash-match the originals); migrated back to a new local directory (restored
+  hashes match) and browsed again, 5/5. It found that a move back to local without `--delete-source`
+  left no way to clean the bucket objects later; fixed in the next commit (the old location stays
+  recorded and a later `--delete-source` run quarantines each object once its restored file verifies).
+- 2026-12-21 — M8: real-provider smoke test on B2 EU Central (`epix-photonix-dev`, from the
+  `objstore-qa` stack) and operator docs — commit `COMMIT_M8`. Ten-file import (synthetic
+  4000×3000 JPEGs, 34.2 MB) into the remote library: `import_photos` 2.2 s, all ten `V` 9.5 s
+  after the start (≈ 0.95 s per file, ≈ 3.6 MB/s, polled every 3 s). The library then held 97
+  objects, 93.3 MB: 24 originals 69.8 MB (plaintext 69.7 MB, so age adds < 0.1 %), 72 derivatives
+  23.5 MB, 1 manifest. Empty-cache walkthrough (thumbnail cache and scratch originals wiped): grid
+  24/24 thumbnails, viewer, 10/10 downloads hash-match the sources after one 202, 36 s for the
+  whole script. `storage_fsck --deep`: 24 originals re-hashed in 7.9 s, exit 0. `export_library`:
+  24 files, 69.7 MB in 3.9 s, hashes match. Versions: an object written twice had two versions and
+  `delete()` left none (no hidden versions, no delete marker). `checksum_mode=when_supported`:
+  single-part and 11 MiB multipart uploads both succeed on B2, so either mode works there; the
+  default stays `when_required`. README "Storage" section, the commented environment variables in
+  `docker/docker-compose.example.yml` (`photonix` and the `photonix-ml` sidecar) and an environment
+  variable table in `docs/storage.md`. There is no `STORAGE_WORKERS` variable (earlier notes named
+  one); the variables are `PHOTONIX_STORAGE_IDENTITY`, `SCRATCH_DIR`, `DERIVATIVE_CACHE_MAX_BYTES`,
+  `SCRATCH_ORIGINALS_MAX_BYTES` and `STORAGE_MULTIPART_THRESHOLD`. Also in this commit: the M7
+  walkthrough's fix for leftover objects after a move back to local (checked live: a move back without
+  `--delete-source` prints the follow-up command, which quarantined all 20 of the library's objects
+  once the restored files verified).
 
 ---
 
@@ -843,13 +868,13 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 ### M8 — Real-provider smoke test and operator docs
 
-- [ ] Run M3's ten-file import, M4's empty-cache walkthrough, `storage_fsck --deep` and
+- [x] Run M3's ten-file import, M4's empty-cache walkthrough, `storage_fsck --deep` and
       `export_library` against the B2 development bucket; record object counts, bytes stored,
       and seconds per file in the Progress log.
-- [ ] Confirm on B2 that deleting a key leaves no hidden version (`aws s3api
+- [x] Confirm on B2 that deleting a key leaves no hidden version (`aws s3api
       list-object-versions`), and that the `when_required` checksum default uploads cleanly;
       record what `when_supported` does there.
-- [ ] README "Storage" section linking `docs/storage.md`, and the new environment variables in
+- [x] README "Storage" section linking `docs/storage.md`, and the new environment variables in
       `docker/docker-compose.example.yml` as commented lines, for both the `photonix` service
       and the commented `photonix-ml` sidecar (it needs `PHOTONIX_STORAGE_IDENTITY` too, but
       not the photo or raw volumes for remote libraries).

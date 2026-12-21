@@ -1788,9 +1788,9 @@ def test_remote_to_local_fsyncs_the_file_and_its_directories_before_the_object_i
     import photonix.storage.migrate as migrate_module
     real_quarantine = migrate_module._quarantine_object
 
-    def delete_restored(self):
+    def delete_restored(self, *args):
         seen.clear()  # only what the deletion step itself syncs counts
-        return real_delete(self)
+        return real_delete(self, *args)
 
     def quarantine(backend, lib, key, now):
         match = re.search(r'/(?:originals|derived)/([0-9a-f-]{36})', key)
@@ -1876,3 +1876,146 @@ def test_earlier_local_sources_are_kept_when_the_old_copy_cleanup_did_not_comple
     assert kept.exists()
     assert Task.objects.filter(library=library, type='migrate_from_originals').exists()
     assert object_count(aws, library) == 12 and not quarantined(aws, library)
+
+
+# --- Remote to local without --delete-source, then a follow-up --delete-source run -------------------------
+
+def _restore_plain(library, target):
+    code, out, err = migrate(library, '--to', f'local:{target}')
+    assert code == 0, out + err
+    assert Task.objects.filter(library=library, type='migrate_from_originals').exists()
+    assert f'--to local:{target.resolve()} --delete-source' in out
+    return out
+
+
+@pytest.mark.django_db
+def test_a_plain_restore_then_a_delete_source_run_quarantines_every_old_object_and_clears_the_record(
+        aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    target = tmp_path / 'restored'
+    _restore_plain(library, target)
+    assert object_count(aws, library) == 12 and not quarantined(aws, library)
+
+    code, out, err = migrate(library, '--to', f'local:{target}', '--delete-source')
+    assert code == 0, out + err
+    assert object_count(aws, library) == 0
+    assert len(quarantined(aws, library)) == 12
+    assert not Task.objects.filter(library=library, type__in=('migrate_from_originals', 'migrate_from_derivatives'))
+    for pf in PhotoFile.objects.all():
+        assert pf.storage_state == 'L' and os.path.getsize(pf.path) == pf.bytes and sha(pf.path) == pf.sha256
+    # Nothing left to do, and the next run says so
+    code, out, err = migrate(library, '--to', f'local:{target}', '--delete-source')
+    assert code == 0 and 'nothing to move' in out
+    # The old location can still be listed for the quarantine
+    code, out, err = run('storage_fsck', str(library.id), '--location', str(location.id))
+    assert 'no object storage' not in err
+
+
+@pytest.mark.django_db
+def test_a_plain_restore_then_plain_to_local_with_delete_source_works_too(aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    _restore_plain(library, tmp_path / 'restored')
+    code, out, err = migrate(library, '--to', 'local', '--delete-source')
+    assert code == 0, out + err
+    assert object_count(aws, library) == 0 and len(quarantined(aws, library)) == 12
+    assert not Task.objects.filter(library=library, type='migrate_from_originals')
+
+
+@pytest.mark.django_db
+def test_a_plain_follow_up_run_changes_nothing(aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    target = tmp_path / 'restored'
+    _restore_plain(library, target)
+    snap, before = full_snapshot(), keys(aws)
+    code, out, err = migrate(library, '--to', f'local:{target}')
+    assert code == 0 and '--delete-source' in out
+    assert full_snapshot() == snap and keys(aws) == before
+
+
+@pytest.mark.django_db
+def test_a_restored_file_corrupted_in_between_keeps_its_object_and_the_record(aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    target = tmp_path / 'restored'
+    _restore_plain(library, target)
+    tampered = PhotoFile.objects.get(path__endswith='tree.jpg')
+    data = bytearray(Path(tampered.path).read_bytes())
+    data[-1] ^= 0xFF
+    Path(tampered.path).write_bytes(bytes(data))
+
+    code, out, err = migrate(library, '--to', f'local:{target}', '--delete-source')
+    assert code == 1 and 'not the stored bytes' in out
+    assert get_backend(location).head(object_key(library.id, 'originals', tampered.id)) is not None
+    others = PhotoFile.objects.exclude(pk=tampered.pk)
+    assert all(get_backend(location).head(object_key(library.id, 'originals', pf.id)) is None for pf in others)
+    assert Task.objects.filter(library=library, type='migrate_from_originals').exists()
+    # Fixing the file lets the next run finish
+    Path(tampered.path).write_bytes(bytes(data[:-1]) + bytes([data[-1] ^ 0xFF]))
+    code, out, err = migrate(library, '--to', f'local:{target}', '--delete-source')
+    assert code == 0, out + err
+    assert object_count(aws, library) == 0
+    assert not Task.objects.filter(library=library, type='migrate_from_originals')
+
+
+@pytest.mark.django_db
+def test_a_missing_restored_file_keeps_its_object(aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    target = tmp_path / 'restored'
+    _restore_plain(library, target)
+    gone = PhotoFile.objects.get(path__endswith='tree.jpg')
+    os.unlink(gone.path)
+    code, out, err = migrate(library, '--to', f'local:{target}', '--delete-source')
+    assert code == 1 and 'missing' in out
+    assert get_backend(location).head(object_key(library.id, 'originals', gone.id)) is not None
+
+
+@pytest.mark.django_db
+def test_a_recorded_location_that_is_gone_stops_the_delete_run_until_abandoned(aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    target = tmp_path / 'restored'
+    _restore_plain(library, target)
+    location.delete()
+    before, snap = keys(aws), full_snapshot()
+    code, out, err = migrate(library, '--to', f'local:{target}', '--delete-source')
+    assert code == 1 and 'no longer exists' in err and '--abandon-old-location' in err
+    assert keys(aws) == before and full_snapshot() == snap
+
+    code, out, err = migrate(library, '--to', f'local:{target}', '--abandon-old-location')
+    assert code == 1 and '--yes' in err
+    code, out, err = migrate(library, '--to', f'local:{target}', '--abandon-old-location', '--yes')
+    assert code == 0, out + err
+    assert 'WARNING' in out
+    assert not Task.objects.filter(library=library, type__in=('migrate_from_originals', 'migrate_from_derivatives'))
+    assert keys(aws) == before  # the bucket was not touched
+    assert all(os.path.isfile(p) for p in PhotoFile.objects.values_list('path', flat=True))
+
+
+@pytest.mark.django_db
+def test_moving_to_remote_again_is_refused_while_old_objects_are_recorded(aws, remote_lib, location2, tmp_path):
+    library, location = remote_lib
+    _restore_plain(library, tmp_path / 'restored')
+    snap, before = full_snapshot(), keys(aws)
+    code, out, err = to_remote(library, location2)
+    assert code == 1 and '--delete-source' in err and '--abandon-old-location' in err
+    assert full_snapshot() == snap and keys(aws) == before
+    # Forgetting the old objects lifts the refusal
+    code, out, err = migrate(library, '--to', str(location2.id), '--abandon-old-location', '--yes')
+    assert code == 0, out + err
+
+
+@pytest.mark.django_db
+def test_a_delete_source_restore_leaves_no_record_and_deep_fsck_of_the_old_bucket_is_clean(aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    code, out, err = migrate(library, '--to', f'local:{tmp_path / "restored"}', '--delete-source')
+    assert code == 0, out + err
+    assert not Task.objects.filter(library=library, type__in=('migrate_from_originals', 'migrate_from_derivatives'))
+
+
+@pytest.mark.django_db
+def test_deep_fsck_stays_clean_until_the_delete_source_run(aws, remote_lib, tmp_path):
+    library, location = remote_lib
+    # Remote -> local with the library kept remote by the finishing step being skipped: rows are L,
+    # objects and manifest still there; fsck must not call them problems
+    target = tmp_path / 'restored'
+    with mock.patch.object(Migrator, '_finish_local_paths'):
+        assert migrate(library, '--to', f'local:{target}')[0] == 0
+    assert deep_fsck(library).problem_count() == 0

@@ -492,6 +492,12 @@ class Migrator:
     def _to_remote(self):
         self._check_target()
         current = current_location(self.library)
+        if current is None and self._migrating_from(strict=False) is not None:
+            # Safe option: refuse. The old objects of an earlier move to local disk are still recorded;
+            # starting another move now would lose track of them.
+            raise MigrationError('The old objects of an earlier move to local disk are still in their bucket. '
+                                 'Run migrate_library_storage <library> --to local:<directory> --delete-source '
+                                 'first, or --abandon-old-location --yes to forget them')
         has_work = (self._rows().filter(storage_state='L').exists() or self._unfinished_owned().exists())
         if current is None and not has_work:
             self.report.notes.append('The library has no local files: nothing to migrate '
@@ -707,6 +713,9 @@ class Migrator:
     # --- backing out ------------------------------------------------------------------
 
     def _back_out(self):
+        if current_location(self.library) is None and self._migrating_from(strict=False) is not None:
+            self._clean_up_after_restore()
+            return
         self._back_out_rows()
         remote = self._rows().exclude(storage_state='L').count()
         if remote:
@@ -1091,8 +1100,12 @@ class Migrator:
         self._check_directory_length(self.target_dir)
         store = library.paths.filter(type='St', backend_type='S3').select_related('storage_location').first()
         if store is None:
-            self.report.notes.append('The library has no object storage attached: nothing to move to local disk')
+            self._clean_up_after_restore()
             return
+        if self._migrating_from(strict=False) is not None:
+            raise MigrationError('An earlier move of this library is not finished (its old copies are still '
+                                 'recorded). Finish it first (run it again with --delete-source), or run with '
+                                 '--abandon-old-location --yes to forget the old copies')
         self._check_target_dir()
         os.makedirs(self.target_dir, exist_ok=True)
         self.root = os.path.realpath(self.target_dir)
@@ -1110,7 +1123,7 @@ class Migrator:
             else:
                 self._ok()
         if self.delete_source:
-            self._delete_restored_objects()
+            self._delete_restored_objects(*library_locations(self.library))
         for pf in self._rows().filter(storage_state__in=('S', 'U')).order_by('id')[:50]:
             self.report.pending.append(f'{pf.id} ({pf.path}) is not stored yet (state {pf.storage_state})')
         if self._rows().filter(storage_state__in=('S', 'U')).exists():
@@ -1253,14 +1266,46 @@ class Migrator:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(leftover)
 
-    def _delete_restored_objects(self):
+    def _clean_up_after_restore(self):
+        """The library is local already (no object storage attached). If an
+        earlier `--to local` left the old objects (recorded in the
+        migrate_from_* tasks), `--delete-source` quarantines each one whose
+        local file re-verifies right now, then forgets the record."""
+        record = self._migrating_from()   # a missing location raises, naming the fix
+        if record is None:
+            self.report.notes.append('The library has no object storage attached: nothing to move to local disk')
+            return
+        originals, derivatives = record
+        if not self.delete_source:
+            self.report.notes.append(
+                f'The library is already on local disk. The old objects at {originals.name} are kept; run '
+                f'again with --delete-source to move them to its quarantine (each only after its local file '
+                f'is verified), or with --abandon-old-location --yes to forget them')
+            return
+        try:
+            for location in {originals.id: originals, derivatives.id: derivatives}.values():
+                get_backend(location).head(f'{self.library.id}/migrate-probe')
+        except Exception as e:
+            raise MigrationError(
+                f'The old storage location {originals.name} (recorded by an earlier move) cannot be used '
+                f'({type(e).__name__}: {str(e)[:200]}). Restore its access (keys, bucket), or run again with '
+                f'--abandon-old-location --yes to forget the old copies')
+        self.root = os.path.realpath(self.target_dir) if self.target_dir and os.path.isdir(self.target_dir) else None
+        self._delete_restored_objects(originals, derivatives)
+        if self.report.failures:
+            self.report.notes.append('Some old objects were kept (the failures above); run the command again')
+            return
+        self._clear_migrating_from()
+        self.report.notes.append('Old objects of the restored files are in the old bucket\'s quarantine '
+                                 '(<library id>/quarantine/<date>/), recoverable until purged')
+
+    def _delete_restored_objects(self, originals, derivatives):
         """Move the bucket objects of rows that are local now to the library's
         quarantine, when the local file is, right now, exactly the stored
         bytes (fsynced and read back fresh). Runs over every local row that has
         a recorded sha256 and an object in the bucket, so a run killed after
         the flip is finished by the next one. Recoverable until the quarantine
         is purged."""
-        originals, derivatives = library_locations(self.library)
         original_backend = get_backend(originals)
         derivative_backend = get_backend(derivatives)
         now = _now()
@@ -1275,7 +1320,7 @@ class Migrator:
                     raise FileFailure('the local file is missing; the object is kept')
                 if os.path.getsize(pf.path) != pf.bytes or _durable_sha256(pf.path) != pf.sha256:
                     raise FileFailure('the local file is not the stored bytes; the object is kept')
-                _fsync_parents(pf.path, self.root)
+                _fsync_parents(pf.path, getattr(self, 'root', None))
                 for size in settings.THUMBNAIL_SIZES:
                     _quarantine_object(derivative_backend, self.library,
                                        object_key(self.library.id, 'derived', pf.id, size,
@@ -1292,7 +1337,14 @@ class Migrator:
             if self._rows().exclude(storage_state='L').exists():
                 self.report.notes.append('The library still has remote files; its store path stays object storage')
                 return
+            old_originals, old_derivatives = library_locations(self.library)
             with transaction.atomic():
+                if not self.delete_source:
+                    # Remember where the objects stay, so a later --delete-source run can quarantine them
+                    self._clear_migrating_from()
+                    Task(type=FROM_ORIGINALS, subject_id=old_originals.id, library=self.library, status='C').save()
+                    Task(type=FROM_DERIVATIVES, subject_id=old_derivatives.id, library=self.library,
+                         status='C').save()
                 store = self.library.paths.filter(type='St', backend_type='S3').first()
                 if store is not None:
                     LibraryPath.objects.filter(pk=store.pk).update(
@@ -1301,6 +1353,8 @@ class Migrator:
                 LibraryPath.objects.filter(library=self.library, type='Th', backend_type='S3').delete()
             self.say(f'Library store path is now {self.root}')
         self.report.notes.append(
-            'The old objects and manifests remain in the bucket' if not self.delete_source else
+            f'The old objects and manifests remain in the bucket. To move the objects to its quarantine once '
+            f'you are happy with the local copies, run: migrate_library_storage {self.library.id} '
+            f'--to local:{self.root} --delete-source' if not self.delete_source else
             'Objects of the moved files are in the bucket\'s quarantine (<library id>/quarantine/<date>/), '
             'recoverable until purged; manifests remain')
