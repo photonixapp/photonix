@@ -212,7 +212,7 @@ silently implement something else.
   left no way to clean the bucket objects later; fixed in the next commit (the old location stays
   recorded and a later `--delete-source` run quarantines each object once its restored file verifies).
 - 2026-12-21 — M8: real-provider smoke test on B2 EU Central (`epix-photonix-dev`, from the
-  `objstore-qa` stack) and operator docs — commit `COMMIT_M8`. Ten-file import (synthetic
+  `objstore-qa` stack) and operator docs — commit `30b6caf8`. Ten-file import (synthetic
   4000×3000 JPEGs, 34.2 MB) into the remote library: `import_photos` 2.2 s, all ten `V` 9.5 s
   after the start (≈ 0.95 s per file, ≈ 3.6 MB/s, polled every 3 s). The library then held 97
   objects, 93.3 MB: 24 originals 69.8 MB (plaintext 69.7 MB, so age adds < 0.1 %), 72 derivatives
@@ -230,6 +230,20 @@ silently implement something else.
   walkthrough's fix for leftover objects after a move back to local (checked live: a move back without
   `--delete-source` prints the follow-up command, which quarantined all 20 of the library's objects
   once the restored files verified).
+- 2026-12-21 — M9: `epix-infra` PR damianmoore/epix-infra#164 (commits `306c45d`, `5373ee3`), not
+  applied. `apps/photonix/` modelled on `photonix-demo`: `Recreate`, the image pinned by digest
+  (`PHOTONIX_IMAGE`, validated), `LOW_MEMORY=1`, requests 3Gi/500m and limits 4Gi/3 CPU on the existing
+  node pool, the `photonix` database on the shared Postgres (primary, not the pooler), Redis DB 4,
+  Ingress/TLS and a `photos` CNAME, Secrets for the identity and the B2 key, a 300Gi `/data` PVC
+  (`photonix_data_size`), and a suspended restic restore CronJob (optional `--host`/`--path`, fails on
+  an empty restore). Deviations: everything sits behind `PHOTONIX_ENABLED` (default false), so an
+  unrelated whole-root apply after the merge creates nothing before M10; replicas come from `.env`
+  (`PHOTONIX_REPLICAS`), so the restore procedure (replicas 0, apply, run the job, replicas 1, apply)
+  isn't undone by its own apply; the B2 buckets aren't managed in that repo, so the abort-incomplete-
+  multipart lifecycle rule is a manual M10 step. Targeted plan, with the module on: 11 to add, 1 to
+  change (the shared Postgres Cluster gains the `photonix` managed role, which CNPG reconciles without
+  a restart), 0 to destroy. The additions outside the `photonix` namespace are the DNS record and the
+  database objects in `postgres`. One lens round (A, B and D with the KB lessons), then a fix round.
 
 ---
 
@@ -885,11 +899,11 @@ on the B2 development library.
 
 ### M9 — `epix-infra` changes (PR only, not applied)
 
-- [ ] `apps/photonix/` module modelled on `apps/photonix-demo/main.tf`: Deployment with the
+- [x] `apps/photonix/` module modelled on `apps/photonix-demo/main.tf`: Deployment with the
       image pinned by digest, database on the shared Postgres, Redis, the §0 hostname,
       `PHOTONIX_STORAGE_IDENTITY` and the B2 key as Secrets, a scratch volume for `/data`
       sized for one restored year plus caches, resource requests per the §0 node answer.
-- [ ] A suspended Job template that runs `restic restore --include <year path>` from the US B2
+- [x] A suspended Job template that runs `restic restore --include <year path>` from the US B2
       repository into `/data/import/<year>` on the scratch volume.
 
 **Verify:** the attached `terraform plan` shows only additions in the `photonix` namespace.
