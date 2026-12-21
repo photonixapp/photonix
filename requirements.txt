@@ -4,16 +4,16 @@ matplotlib==3.11.1
 opencv-python-headless==4.13.0.92
 annoy==1.17.3
 
-Django==6.0.7
+Django==6.0.11
 django-cors-headers==4.9.0
 django-filter==25.2
-PyJWT==2.13.0
+PyJWT==2.15.0
 django-graphql-jwt==0.4.0
 
 graphene==3.4.3
 graphene-django==3.2.3
 Markdown==3.10.2
-Pillow==12.3.0
+Pillow==13.0.0
 
 asyncinotify==4.4.4
 python-dateutil==2.9.0.post0
