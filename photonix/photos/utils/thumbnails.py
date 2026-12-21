@@ -8,6 +8,7 @@ from PIL import Image, ImageOps, ImageFile
 import numpy as np
 
 from django.conf import settings
+from django.utils import timezone
 from photonix.photos.models import Photo, PhotoFile, Task
 
 
@@ -31,13 +32,41 @@ def generate_thumbnails_for_photo(photo, task):
             task.failed(f'Photo instance does not exist with id={photo}')
             return
 
-    for thumbnail in settings.THUMBNAIL_SIZES:
-        if thumbnail[4]:  # Required from the start
-            try:
-                get_thumbnail(photo=photo, width=thumbnail[0], height=thumbnail[1], crop=thumbnail[2], quality=thumbnail[3], force_regenerate=True, force_accurate=thumbnail[5])
-            except (FileNotFoundError, IndexError):
-                task.failed()
-                return
+    files = list(photo.files.all())
+    remote_files = [photo_file for photo_file in files if photo_file.is_remote]
+    if remote_files:
+        # Files kept in object storage get every derivative made now, while
+        # the original is still on local disk, and uploaded. A file whose
+        # derivatives are already stored is skipped, so a repeat run uploads
+        # nothing
+        try:
+            generate_remote_derivatives(remote_files)
+        except (FileNotFoundError, IndexError):
+            task.failed()
+            return
+        except Exception as e:
+            task.failed(f'Storing derivatives of photo {photo.id} failed: {type(e).__name__}: {e}')
+            return
+        # A photo can have local and remote files at once (a library part way
+        # through migrate_library_storage): the local ones are thumbnailed too
+        for photo_file in files:
+            if photo_file.is_remote:
+                continue
+            for thumbnail in settings.THUMBNAIL_SIZES:
+                if thumbnail[4]:  # Required from the start
+                    try:
+                        get_thumbnail(photo_file=photo_file, width=thumbnail[0], height=thumbnail[1], crop=thumbnail[2], quality=thumbnail[3], force_regenerate=True, force_accurate=thumbnail[5])
+                    except (FileNotFoundError, IndexError):
+                        task.failed()
+                        return
+    else:
+        for thumbnail in settings.THUMBNAIL_SIZES:
+            if thumbnail[4]:  # Required from the start
+                try:
+                    get_thumbnail(photo=photo, width=thumbnail[0], height=thumbnail[1], crop=thumbnail[2], quality=thumbnail[3], force_regenerate=True, force_accurate=thumbnail[5])
+                except (FileNotFoundError, IndexError):
+                    task.failed()
+                    return
 
     if photo.thumbnailed_version < THUMBNAILER_VERSION:
         photo.thumbnailed_version = THUMBNAILER_VERSION
@@ -50,6 +79,29 @@ def generate_thumbnails_for_photo(photo, task):
         task.complete(next_type='classify_images', next_subject_id=photo.id)
 
 
+def generate_remote_derivatives(photo_files):
+    """Make all THUMBNAIL_SIZES for each remote PhotoFile and upload them.
+
+    derivatives_stored_version is set only once every size of a file has been
+    uploaded and checked, because the spool sweep keys off it.
+    """
+    from photonix.storage.library import regeneration_source, store_derivative
+
+    for photo_file in photo_files:
+        if PhotoFile.objects.filter(pk=photo_file.pk, derivatives_stored_version=THUMBNAILER_VERSION).exists():
+            # Already stored (and possibly swept, so the source may be gone)
+            continue
+        # The spool or raw JPEG while it exists; after the sweep (a thumbnailer
+        # version bump) the original is fetched back from the bucket. Always
+        # remade, never taken from the cache, which may hold older output.
+        with regeneration_source(photo_file) as source_path:
+            for thumbnail in settings.THUMBNAIL_SIZES:
+                path = get_thumbnail(photo_file=photo_file, width=thumbnail[0], height=thumbnail[1], crop=thumbnail[2], quality=thumbnail[3], force_regenerate=True, force_accurate=thumbnail[5], source_path=source_path)
+                store_derivative(photo_file, thumbnail, path)
+        PhotoFile.objects.filter(pk=photo_file.pk).update(
+            derivatives_stored_version=THUMBNAILER_VERSION, updated_at=timezone.now())
+
+
 def get_thumbnail_path(photo_file_id, width=256, height=256, crop='cover', quality=75):
     directory = Path(f'{settings.THUMBNAIL_ROOT}/photofile/{width}x{height}_{crop}_q{quality}')
     directory.mkdir(parents=True, exist_ok=True)
@@ -60,7 +112,7 @@ def get_thumbnail_url(photo_file_id, width=256, height=256, crop='cover', qualit
     return f'{settings.THUMBNAIL_URL}photofile/{width}x{height}_{crop}_q{quality}/{photo_file_id}.jpg'
 
 
-def get_thumbnail(photo_file=None, photo=None, width=256, height=256, crop='cover', quality=75, return_type='path', force_regenerate=False, force_accurate=False):
+def get_thumbnail(photo_file=None, photo=None, width=256, height=256, crop='cover', quality=75, return_type='path', force_regenerate=False, force_accurate=False, source_path=None, allow_original_fetch=True):
     if not photo_file:
         if not isinstance(photo, Photo):
             photo = Photo.objects.get(id=photo)
@@ -72,7 +124,8 @@ def get_thumbnail(photo_file=None, photo=None, width=256, height=256, crop='cove
     output_path = get_thumbnail_path(photo_file.id, width, height, crop, quality)
     output_url = get_thumbnail_url(photo_file.id, width, height, crop, quality)
 
-    if os.path.exists(output_path):
+    remote = photo_file.is_remote
+    if os.path.exists(output_path) and not (remote and force_regenerate):
         if return_type == 'bytes':
             return open(output_path, 'rb').read()
         elif return_type == 'url':
@@ -80,8 +133,20 @@ def get_thumbnail(photo_file=None, photo=None, width=256, height=256, crop='cove
         else:
             return output_path
 
+    if remote and source_path is None:
+        # Cache miss for a file in object storage: fetch the stored derivative
+        # (unless a remake was asked for), and only if the bucket has none make
+        # it from the original. Web requests pass allow_original_fetch=False so
+        # that never means downloading an original inside the request.
+        from photonix.storage.library import derivative_size, ensure_derivative_local, regeneration_source
+        size = derivative_size(width, height, crop, quality)
+        if not force_regenerate and size and ensure_derivative_local(photo_file, size):
+            return get_thumbnail(photo_file=photo_file, width=width, height=height, crop=crop, quality=quality, return_type=return_type, force_accurate=force_accurate)
+        with regeneration_source(photo_file, allow_fetch=allow_original_fetch) as regen_path:
+            return get_thumbnail(photo_file=photo_file, width=width, height=height, crop=crop, quality=quality, return_type=return_type, force_regenerate=True, force_accurate=force_accurate, source_path=regen_path)
+
     # Read base image and metadata
-    input_path = photo_file.base_image_path
+    input_path = source_path or photo_file.base_image_path
     ImageFile.LOAD_TRUNCATED_IMAGES = True
     im = Image.open(input_path)
 
@@ -120,7 +185,12 @@ def get_thumbnail(photo_file=None, photo=None, width=256, height=256, crop='cove
     # Update PhotoFile DB model with version of thumbnailer
     if photo_file.thumbnailed_version != THUMBNAILER_VERSION:
         photo_file.thumbnailed_version = THUMBNAILER_VERSION
-        photo_file.save()
+        if photo_file.is_remote:
+            # A full save() could write a stale storage_state back
+            PhotoFile.objects.filter(pk=photo_file.pk).update(
+                thumbnailed_version=THUMBNAILER_VERSION, updated_at=timezone.now())
+        else:
+            photo_file.save()
 
     # Return accordingly
     if return_type == 'bytes':

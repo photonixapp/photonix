@@ -79,6 +79,9 @@ export interface PhotoDetail {
   rotation: number
   userRotation: number
   downloadUrl: string | null
+  // Largest side of what deep-zoom tiles are cut from; below max(width, height)
+  // for a remote photo whose original has not been loaded
+  tileMaxDimension: number | null
   location: [number, number] | null
   takenAt: string | null
   aperture: number | null
@@ -112,6 +115,14 @@ export interface SaveRotationResponse {
   savePhotofileRotation: {
     ok: boolean
     rotation: number
+  }
+}
+
+export interface LoadOriginalResponse {
+  loadOriginal: {
+    ok: boolean
+    pending: boolean
+    tileMaxDimension: number | null
   }
 }
 

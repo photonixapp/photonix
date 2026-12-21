@@ -47,11 +47,8 @@
       "type": "St",
       "backend_type": "Lo",
       "path": "/data/photos/",
-      "url": "/photos/",
       "delete_after_import": false,
-      "watch_for_changes": false,
-      "s3_access_key_id": null,
-      "s3_secret_key": null
+      "watch_for_changes": false
     }
   },
   {

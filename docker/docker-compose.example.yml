@@ -4,8 +4,8 @@ services:
     volumes:
       - ./data:/data
     command: >
-      /bin/sh -c "mkdir -p /data/photos /data/raw-photos-processed /data/cache /data/models &&
-                  chown -R 2000:2000 /data/photos /data/raw-photos-processed /data/cache /data/models"
+      /bin/sh -c "mkdir -p /data/photos /data/raw-photos-processed /data/cache /data/models /data/scratch &&
+                  chown -R 2000:2000 /data/photos /data/raw-photos-processed /data/cache /data/models /data/scratch"
 
   postgres:
     container_name: photonix-postgres
@@ -58,12 +58,21 @@ services:
       # exception is CLIP semantic-search *queries*, whose lightweight text
       # encoding still runs in this container's web process.
       # CLASSIFICATION_DISABLED: 1
+      # Object storage (see docs/storage.md). Required for libraries kept in a
+      # bucket; generate with: manage.py generate_storage_identity
+      # PHOTONIX_STORAGE_IDENTITY: AGE-SECRET-KEY-PQ-1...
+      # Optional tuning, defaults shown (bytes):
+      # SCRATCH_DIR: /data/scratch
+      # SCRATCH_ORIGINALS_MAX_BYTES: 5368709120
+      # DERIVATIVE_CACHE_MAX_BYTES: 21474836480
+      # STORAGE_MULTIPART_THRESHOLD: 134217728
       # More configuration options here: https://photonix.org/docs/configuration/
     volumes:
       - ./data/photos:/data/photos
       - ./data/raw-photos-processed:/data/raw-photos-processed
       - ./data/cache:/data/cache
       - ./data/models:/data/models
+      - ./data/scratch:/data/scratch
     links:
       - postgres
       - redis
@@ -89,6 +98,10 @@ services:
   #     POSTGRES_USER: postgres
   #     POSTGRES_PASSWORD: password
   #     REDIS_HOST: redis
+  #     # Needed to decrypt remote (object storage) libraries. The photo and
+  #     # raw volumes below are not needed for libraries kept in a bucket.
+  #     PHOTONIX_STORAGE_IDENTITY: AGE-SECRET-KEY-PQ-1...
+  #     # DERIVATIVE_CACHE_MAX_BYTES: 21474836480
   #   volumes:
   #     - ./data/photos:/data/photos
   #     - ./data/raw-photos-processed:/data/raw-photos-processed

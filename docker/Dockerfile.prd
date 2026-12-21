@@ -35,6 +35,25 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && \
                    /tmp/* \
                    /var/tmp/*
 
+# Install the age encryption tool (age, age-keygen, age-inspect) from its
+# release tarball, pinned by version and checked against its SHA-256.
+# photonix/storage/crypto.py runs these binaries for object storage. They
+# reach the final stage with the /usr/local/bin copy below.
+ARG AGE_VERSION=v1.4.0
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) AGE_ARCH=amd64; AGE_SHA256=63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd ;; \
+        arm64) AGE_ARCH=arm64; AGE_SHA256=2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436 ;; \
+        armhf) AGE_ARCH=arm; AGE_SHA256=691d0d9800eaea8842a3e532c1d35e1cebe1f63c604255887dc8d54c06dafbd5 ;; \
+        *) echo "No age release for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/age.tar.gz "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-${AGE_ARCH}.tar.gz"; \
+    echo "${AGE_SHA256}  /tmp/age.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/age.tar.gz -C /tmp; \
+    install -m 0755 /tmp/age/age /tmp/age/age-keygen /tmp/age/age-inspect /usr/local/bin/; \
+    rm -rf /tmp/age /tmp/age.tar.gz; \
+    age --version
+
 # Install Python dependencies
 WORKDIR /srv
 COPY docker/pip.conf /etc/pip.conf
@@ -116,7 +135,16 @@ RUN rm -rf \
     /usr/local/lib/python3.13/site-packages/mock \
     /usr/local/lib/python3.13/site-packages/factory \
     /usr/local/lib/python3.13/site-packages/faker \
-    /usr/local/lib/python3.13/site-packages/coverage
+    /usr/local/lib/python3.13/site-packages/coverage \
+    /usr/local/lib/python3.13/site-packages/moto \
+    /usr/local/lib/python3.13/site-packages/moto-*.dist-info \
+    /usr/local/lib/python3.13/site-packages/responses \
+    /usr/local/lib/python3.13/site-packages/responses-*.dist-info \
+    /usr/local/lib/python3.13/site-packages/werkzeug \
+    /usr/local/lib/python3.13/site-packages/werkzeug-*.dist-info \
+    /usr/local/lib/python3.13/site-packages/xmltodict* \
+    /usr/local/lib/python3.13/site-packages/py_partiql_parser \
+    /usr/local/lib/python3.13/site-packages/py_partiql_parser-*.dist-info
 
 
 FROM ${ARCH}python:3.13-slim-trixie

@@ -23,6 +23,9 @@ CLASSIFIER_PRIORITIES = {
     'clip': 40,
 }
 
+# How long a classification task waits after object storage was unreachable
+STORAGE_RETRY_SECONDS = 300
+
 # List of classifiers for iteration (order doesn't matter for execution)
 CLASSIFIERS = list(CLASSIFIER_PRIORITIES.keys())
 
@@ -102,6 +105,7 @@ def process_classification_task(task, runner, model_name=None, model_manager=Non
     """
     # Import here to avoid circular imports
     from photonix.classifiers.model_manager import InsufficientMemoryError
+    from photonix.storage.library import StorageUnavailable
 
     try:
         if not task.claim():
@@ -130,6 +134,12 @@ def process_classification_task(task, runner, model_name=None, model_manager=Non
     except InsufficientMemoryError:
         # Expected during staggered startup - task will be requeued
         task.memory_wait()
+
+    except StorageUnavailable as e:
+        # The bucket couldn't be reached for this photo's working copy. That
+        # is transient, so try again later rather than failing for good
+        logger.warning(f'Storage unavailable for task {task.type} - {task.subject_id}: {e}')
+        task.delay(seconds=STORAGE_RETRY_SECONDS)
 
     except Exception:
         logger.error(f'Error processing task: {task.type} - {task.subject_id}')

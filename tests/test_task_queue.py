@@ -760,3 +760,22 @@ def test_threaded_processor_run_exits_only_when_idle(db, monkeypatch, num_worker
         processor.run(loop=False)
     # Worker threads are shut down either way, so the exit cannot hang
     assert not any(t.is_alive() for t in processor.threads)
+
+
+def test_requeue_stuck_tasks_failed_age_can_be_shorter_than_started_age(db):
+    from datetime import timedelta
+
+    from photonix.photos.utils.tasks import requeue_stuck_tasks
+
+    library = LibraryFactory()
+    started = _make_task(type='store_original', status='S', library=library)
+    failed = _make_task(type='store_original', status='F', library=library)
+    for task in (started, failed):
+        _backdate_task(task, updated_at=timezone.now() - timedelta(hours=2))
+
+    requeue_stuck_tasks('store_original', failed_age_hours=1)
+
+    started.refresh_from_db()
+    failed.refresh_from_db()
+    assert started.status == 'S'
+    assert failed.status == 'P'

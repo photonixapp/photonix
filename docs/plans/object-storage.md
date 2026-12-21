@@ -1,6 +1,6 @@
 # Store libraries in encrypted S3-compatible object storage (Backblaze B2 first)
 
-**Status:** Ready to implement · **Ticket:** [#12](https://github.com/photonixapp/photonix/issues/12) · **Date:** 2026-12-20
+**Status:** In progress (`feat/object-storage`) · **Ticket:** [#12](https://github.com/photonixapp/photonix/issues/12) · **Date:** 2026-12-20
 
 Photonix can only keep photos on a local filesystem. `LibraryPath.backend_type` has had an
 `'S3'` choice since the first migration (`photonix/photos/models.py:69-72`) and the model
@@ -21,7 +21,7 @@ This plan adds a storage layer with a local and an S3 backend, keeps originals a
 (thumbnails and a 4K working copy) in object storage as [age](https://age-encryption.org)
 ciphertext, makes the app work from an empty local disk, and adds the commands to import,
 migrate, verify and export a library. It ends with the founder's instance holding all 8 TB,
-verified, with a second copy in AWS S3 Glacier Deep Archive.
+verified, with the existing restic repository in the US-region B2 account kept as the second copy.
 
 ---
 
@@ -33,25 +33,236 @@ If reality forces a deviation from the design, record it here with the reason �
 silently implement something else.
 
 <!-- - YYYY-MM-DD — M1: <one-line summary> — commit <hash> -->
+- 2026-12-21 — M0: gates checked. `ml-improvement` on `master` (#519); B2 EU Central dev bucket
+  `epix-photonix-dev` (endpoint `s3.eu-central-003.backblazeb2.com`) lists with the dev key from
+  the git-ignored `docker/storage.dev.env`. §0 answered (§2 rows dated 2026-12-21): AWS second
+  copy dropped, so M9 loses its Deep Archive bucket, IAM user, budget change and CronJob, and M10
+  its Deep Archive checks; first import is `photos_to_import`. The model-hosting box stays open:
+  it doesn't block this plan.
+- 2026-12-21 — M1: storage package (`backends.py`, `crypto.py`, `generate_storage_identity`),
+  age v1.4.0 pinned by SHA-256 in the dev, prd and ml images, boto3 1.45.5 and moto 5.2.7 —
+  commit `9cf9f0b1`. age gate, run in the dev image: `age-keygen` defaults to post-quantum
+  (`AGE-SECRET-KEY-PQ-1…` 77 chars, `age1pq1…` recipient 1,959 chars; `-pq=false` gives classic),
+  so the §6 fallback is unused. Identity supplied through an `os.pipe()` passed as
+  `-i /dev/fd/N` (written and closed before the child starts; never argv, env or disk); `-i -`
+  also works but then the ciphertext can't come on stdin. Overhead: +1,659 B on 10 KiB (header
+  1,627), +18,027 B on 64 MiB (64 MiB encrypt 0.05 s, decrypt 0.04 s). 100 × 10 KiB, one process
+  each: encrypt 0.25 s, decrypt 0.30 s, under the 2 s stop line. `age-inspect --json` reports
+  `"postquantum":"yes"`, stanza `mlkem768x25519`. Deviations: `get_backend` builds only `S3`
+  (a location has no local root; `LocalBackend(root)` is built directly); `delete` issues one
+  `DeleteObject` per version (explicit `VersionId='null'` for pre-versioning objects) instead of
+  `DeleteObjects`, whose required checksum header providers treat differently; a wrong-MD5 test
+  was dropped because moto doesn't check `Content-MD5`; tests use a fake library until M2 adds
+  the fields. `ensure_library_keys` race moved to M2 (box added). Multipart reads a 64 MiB part
+  into memory per worker — size `STORAGE_WORKERS` with that in mind in M3. The ml image's age
+  step wasn't built (host disk full); its block is byte-identical to prd's, which built.
+- 2026-12-21 — M2: migration `0023_object_storage`, `StorageLocation` admin, §4.4 guards, the
+  four §4.7 commands, race-safe `ensure_library_keys` — commit `92ba2119`. Implemented on Sonnet
+  (founder instruction for all code-writing agents) despite the `Model: session` line; four
+  session-model lenses plus a confirmation backed it. Live check on `epix-photonix-dev`:
+  `test_storage_location` passed and `list_object_versions` on its prefix showed 0 versions and
+  0 delete markers. Beyond the plan: the migration's reverse refuses while any row is not `'L'`
+  (a rollback would make remote rows look local and old housekeeping would delete them — never
+  roll the image back past 0023 once remote rows exist; M6's `docs/storage.md` must say so);
+  `Library.save` on update never writes the two age fields, so a stale instance can't blank
+  keys; guards also cover inotify DELETE and `delete_child_dir_all_photos`; `delete_all_photos`
+  needs `--include-remote` when remote rows exist; `LibraryType` hides `age_identity_enc` and
+  `PhotoFileType` hides `spool_path`; new commands reject abbreviated flags (argparse read
+  `--secret-access-key X` as `--secret-access-key-file X`) and raise `CommandError`; the
+  settings mutations refuse changing an S3 library's source folder or watch flag; admin locks
+  a location's key-deriving fields once a path uses it; onboarding `step3.tsx` lost its hidden
+  S3 form; `Photo.download_url` returns `/download/{id}/` for remote files;
+  `attach_library_storage` converts an empty local `St` path to S3. Demo fixtures and
+  `import_demo_photos` dropped `LibraryPath.url`. For M9: `bytes` → bigint rewrites
+  `photos_photofile` under an exclusive lock (slow on a big DB) and the dropped columns break
+  old pods, so use the `Recreate` strategy. Deleting a library whose own location is in use
+  is likely blocked by `PROTECT` (fails safe; not changed).
+- 2026-12-21 — M3: remote ingest (`photonix/storage/library.py`, `storage_processor`,
+  `record_remote_photo`, remote `import_photos` with `--delete-after-import`, raw/derivative
+  tasks, spool sweep) — commit `a4ac0281`. Implemented on Sonnet (founder instruction) despite
+  `Model: session`; four lenses and four confirmation rounds, each of which found another way a
+  source could be deleted, now all closed. Live check on `epix-photonix-dev`, re-run on the final code:
+  10 files (7 JPEG, 3 DNG) → 10 rows `V`, 0 failed tasks, source folder empty, 40 objects, prefix then emptied.
+  The final source-delete rule, one helper (`source_safe_to_delete` / `_check_source`) used by
+  both the sweep and the duplicate branch: the row is `V` with its object HEAD-verified; no other
+  row in any library still depends on the file (not `V`, or `V` but derivatives not current or a
+  `process_raw` pending/started/failed), matched by name, sha256 or size and then compared by
+  string, realpath and device/inode (symlinks, hardlinks, local `L` rows); a fresh size+sha256
+  re-hash matches; the dependency check runs again after the hash. Deviations: migration `0024`
+  adds `PhotoFile.delete_source` (the sweep runs in another process) and `stored_multipart`
+  (verify method recorded at upload, not re-derived from the current threshold); uploads hash
+  and encrypt one staged copy, so the bytes stored are the bytes hashed; remote imports take a
+  per-library `redis_lock` around dedup and logical-path choice; spool paths are stored as
+  realpath; a `V` row whose spool now holds other bytes keeps the file and releases the path; the
+  sweep walks rows by id past skipped ones with a 60 s in-memory backoff; failed `store_original`
+  tasks requeue after 1 h, started after 24 h; `storage_processor` clears its own stale
+  `scratch/tmp/store-orig-*` on start; `STORAGE_WORKERS` defaults to cpu/4 (min 1, `LOW_MEMORY`
+  1) via `worker_count`, not a fixed 4, and left `settings.py`; `/data/scratch` is created in
+  the init service of all three compose files; undated files fall back to mtime;
+  `--delete-after-import` on a local library exits 1; `import_photos` rejects abbreviated flags;
+  `SavePhotoFileRotation` updates only its field. For later milestones: swept files have no
+  local base image, so M4's `analysis_source` must land before any real import and must cover
+  the `photonix-ml` sidecar (no spool or scratch mounts there); a thumbnail-version bump on a
+  swept file needs M4's fetch-back; multipart verification needs the instance identity in
+  `storage_processor`, at odds with §4.2's "ingest workers hold no secret key" (fails safe:
+  >128 MiB stays `U`); add a B2 lifecycle rule aborting incomplete multipart uploads (M8/M9);
+  M10's import staging must sit outside `SCRATCH_DIR`. When two libraries import one path, the
+  file goes once both rows are swept-ready if either asked for deletion (tested).
+- 2026-12-21 — M4: read paths — `analysis_source` for every classifier (incl. CLIP, faces,
+  the `photonix-ml` sidecar), remote `get_thumbnail`, `derivative_fetch` and remote downloads
+  behind nginx `X-Accel-Redirect`, remote `photoFileMetadata`, cache pruning in `housekeeping` —
+  commit `6415e177`. Four lenses plus two confirmation rounds. Deviations and additions: the
+  3840 working copy carries no EXIF (it's served unauthenticated), so for a derivative source
+  rotation comes from `exif_rotation + user_rotation` and the location/event classifiers read
+  `Photo.latitude/longitude/taken_at` from the DB (event keeps existing tags when there's no
+  date); fetches stage in `.fetch-*` beside their destination (the sidecar has no scratch) and
+  are hashed before the atomic rename; web requests never fetch an original — a thumbnail with
+  no stored derivative queues `generate_thumbnails` and 404s, and an uncached download queues
+  a `fetch_original` task (run by `storage_processor`) and answers 202 with an auto-refreshing
+  "Preparing your download…" page (errors are a generic 503); B2 outages can't starve gunicorn:
+  a separate read client (5 s connect, 20 s read, 3 attempts), a 15 s fetch-lock wait, a 60 s
+  per-key negative cache and a 60 s per-location breaker; `X-Accel-Redirect` only when the file's
+  realpath sits under the nginx alias, otherwise Django streams it; pruning exits early with no
+  remote rows, is isolated from the rest of housekeeping, streams its scan, and also clears
+  `.fetch-*`/`fetch-*` leftovers older than 1 h; analysis pins its source with a hard link so the
+  sweep can't pull it mid-run; regeneration converts raws into a private temp file, deletes
+  originals it fetched itself, and works by resetting `derivatives_stored_version` to 0;
+  transient storage errors delay classification tasks 300 s instead of failing them. Known
+  limits: mirrored EXIF orientations (2/4/5/7) aren't flipped on the derivative path (pre-existing
+  `exif_rotation` mapping); an undated file's import-time `taken_at` can't be told from a real
+  date; a failed download fetch is retried on the next visit, not on a timer; deep-zoom tiles of
+  swept files are M5 (`tile_source`).
+  Walkthrough on an isolated stack (`objstore-qa`, own Postgres/Redis, dev bucket prefix
+  `m4-qa/`): 12 JPEGs imported with `--delete-after-import` → 12 `V`, source folder empty; in
+  Chromium the grid (12/12 thumbnails), a detail view and the download (202 "preparing", then 200
+  with the original file name, SHA-256 equal to the source) all held, then again after deleting
+  `cache/thumbnails` and `scratch` and restarting (cache refilled from the bucket). `nginx -t`
+  passes on the new config.
+- 2026-12-21 — M5: zoom cap and "Load original" — `tile_source` in `photo_tile`,
+  `Photo.tileMaxDimension`, the `loadOriginal` mutation, the viewer cap and the toolbar button —
+  commit `ecf06844`. Three lenses plus two confirmation rounds. Deviation from §4.6:
+  `loadOriginal` does not call `ensure_original_local` inside the request (M4's rule that web
+  requests never fetch an original); it queues one `load_original` task per file for
+  `storage_processor` and returns `{ok, pending, tileMaxDimension}` at once, and the viewer polls
+  every 1.5 s (up to ~5 min) — a separate task type from `fetch_original` because a raw original is
+  also converted to the scratch JPEG tiles are cut from; a failed load reports `ok: false` and is
+  retried by the next call after 60 s. The 3840 working copy is still fetched inside the tile
+  request (a few MB, behind the per-object lock and the breaker). The viewer caps max scale at
+  `cap / fitted long side` and tile level at `ceil(log2(cap/256))` only when `tileMaxDimension <
+  max(w, h)`; local photos keep the old constants (16, 5), double-click is clamped to the cap, and
+  tile URLs carry `&v=N` after a load. Load polling is tied to the photo id on screen and
+  `fetchPhoto` drops stale responses, so a swipe mid-load can't leave the toolbar (and Delete)
+  acting on the previous photo. (The swipe e2e asserts no request for the previous photo and that Delete
+  targets the shown one, but didn't fail when the guard was reverted: the race isn't reliably hit.) Swept raw JPEGs in `SCRATCH_DIR/raw` are pruned with the originals
+  budget (originals first). The button is icon-only below `sm` so the toolbar fits 375 px.
+  `ui/playwright.config.ts` takes `E2E_BASE_URL` (default unchanged) so e2e can target an isolated
+  stack. Known: just after a swipe, before the new photo's data arrives, a remote photo is briefly
+  uncapped (the viewer can't yet tell remote from local).
+  Walkthrough on `objstore-qa` with a 6000×4000 JPEG and a 4800×3200 DNG imported into the
+  remote library and swept: each showed "Load original", zoom stopped at a 3840 px tile grid
+  (level 4); after clicking, "Loading original…" then the button went (2 s JPEG, 4 s raw incl.
+  conversion) and zoom reached level 5 with visibly finer detail; all 112 tile requests 200.
+  (The stack's `storage_processor` had to be restarted first: it predated the `load_original`
+  task type — a harness note, not a defect; a release restarts every process.)
+- 2026-12-21 — M6: integrity tools — `storage_fsck` (`--deep`, `--delete-orphans`), `storage_manifest`
+  and its nightly `housekeeping` call, `export_library`, `docs/storage.md` and
+  `system/recover_library.sh` — commit `943c36e1`. Three lenses (C with mutation testing) plus three
+  confirmation rounds. Live check: `storage_fsck --deep` on the `objstore-qa` remote library (14 files,
+  14 originals re-hashed) exits 0. Deviations, all toward never losing a photo: `--delete-orphans`
+  quarantines instead of deleting — a verified server-side copy to `<lib>/quarantine/<YYYYMMDD>/…`,
+  then the original is removed — and only `--purge-quarantine-older-than DAYS` (≥ 30, `--yes`)
+  deletes for good, because no database-based rule can tell a genuine orphan from a photo a
+  database restore forgot; an object is quarantinable only with no row, no retained manifest
+  listing it (unless `--include-manifest-listed`, for deliberate deletions), older than 24 h, and
+  created before a readable, non-shrunken manifest, and the command refuses if any manifest is
+  unreadable; manifests are named `manifest-YYYYMMDDTHHMMSSZ` so a same-day re-run can't overwrite
+  one, and an old manifest rotates only when everything it lists is in the new one or gone from the
+  bucket (newest 7 and the monthly oldest for 12 months always kept); fsck holds only key → size and
+  skips rows changed during the listing, and `--deep` aborts after repeated backend errors and
+  takes `--resume-after`; `export_library` takes a lock in `--to`, falls back from hard links to a
+  rename (exFAT/SMB), puts collisions under `_collisions/` and copies local rows under `_local/`;
+  the recovery script lives in `system/` (only that folder ships in the images), needs `jq` or
+  `python3` besides `rclone` and `age`, restores unmapped and quarantined originals under
+  `_unmapped/` and `_quarantine/`, supports plain locations, and refuses manifest paths that would
+  escape the restore dir; `import_photos --library` takes an id or a name. Known: `--deep` at 8 TB
+  is a long run (resumable); derivatives are checked for presence, not size.
+- 2026-12-21 — M7: `migrate_library_storage` — local → remote, remote → local and remote → remote,
+  resumable, `--dry-run` with counts and bytes, `--delete-source` — commit `273aee3b`. Four lenses
+  (C with two mutation runs, 60 then 27 mutants) plus four fix and confirmation rounds. Deviations,
+  all toward never losing a photo: migration `0025` adds `PhotoFile.migration_source_path` and
+  `migration_owned`, written in the same conditional update that flips a row to S, so a later
+  `--delete-source` run (or a back-out to local) knows the original path; a back-out uses it only
+  when it is still the same file. `--delete-source` removes a local source only after a HEAD at the
+  current location and a fresh re-hash (the spool sweep's own check), and is skipped for the run
+  when an unfinished remote → remote move did not verify cleanly; in remote → remote and remote →
+  local moves the old objects are quarantined (as fsck does), not deleted, after every row's new
+  copy is downloaded and hashed (single-part ETag match where possible) and re-checked; the old
+  location stays recorded until that finishes, and a missing or broken old location stops the
+  command unless `--abandon-old-location --yes`; `storage_fsck --location` purges quarantine left
+  in a location the library no longer uses; a canary write proves the destination first;
+  `--to local:` refuses the thumbnail, scratch, raw-processed and cache folders and other
+  libraries' folders; derivatives whose encryption flag differs from the originals are refused;
+  the watcher's library-path check needs a path separator; `Photo.download_url` falls back to
+  `/download/<id>/` outside every local library folder. Thumbnail generation for libraries that are
+  half local, half remote fixed in `thumbnails.py`.
+  Walkthrough on `objstore-qa` with a 5-photo local library: dry-run, migrate to the dev bucket,
+  `--delete-source` (5 sources removed after verify), `storage_fsck --deep` exit 0, browsed (grid 5/5,
+  viewer, 5/5 downloads hash-match the originals); migrated back to a new local directory (restored
+  hashes match) and browsed again, 5/5. It found that a move back to local without `--delete-source`
+  left no way to clean the bucket objects later; fixed in the next commit (the old location stays
+  recorded and a later `--delete-source` run quarantines each object once its restored file verifies).
+- 2026-12-21 — M8: real-provider smoke test on B2 EU Central (`epix-photonix-dev`, from the
+  `objstore-qa` stack) and operator docs — commit `30b6caf8`. Ten-file import (synthetic
+  4000×3000 JPEGs, 34.2 MB) into the remote library: `import_photos` 2.2 s, all ten `V` 9.5 s
+  after the start (≈ 0.95 s per file, ≈ 3.6 MB/s, polled every 3 s). The library then held 97
+  objects, 93.3 MB: 24 originals 69.8 MB (plaintext 69.7 MB, so age adds < 0.1 %), 72 derivatives
+  23.5 MB, 1 manifest. Empty-cache walkthrough (thumbnail cache and scratch originals wiped): grid
+  24/24 thumbnails, viewer, 10/10 downloads hash-match the sources after one 202, 36 s for the
+  whole script. `storage_fsck --deep`: 24 originals re-hashed in 7.9 s, exit 0. `export_library`:
+  24 files, 69.7 MB in 3.9 s, hashes match. Versions: an object written twice had two versions and
+  `delete()` left none (no hidden versions, no delete marker). `checksum_mode=when_supported`:
+  single-part and 11 MiB multipart uploads both succeed on B2, so either mode works there; the
+  default stays `when_required`. README "Storage" section, the commented environment variables in
+  `docker/docker-compose.example.yml` (`photonix` and the `photonix-ml` sidecar) and an environment
+  variable table in `docs/storage.md`. There is no `STORAGE_WORKERS` variable (earlier notes named
+  one); the variables are `PHOTONIX_STORAGE_IDENTITY`, `SCRATCH_DIR`, `DERIVATIVE_CACHE_MAX_BYTES`,
+  `SCRATCH_ORIGINALS_MAX_BYTES` and `STORAGE_MULTIPART_THRESHOLD`. Also in this commit: the M7
+  walkthrough's fix for leftover objects after a move back to local (checked live: a move back without
+  `--delete-source` prints the follow-up command, which quarantined all 20 of the library's objects
+  once the restored files verified).
+- 2026-12-21 — M9: `epix-infra` PR damianmoore/epix-infra#164 (commits `306c45d`, `5373ee3`), not
+  applied. `apps/photonix/` modelled on `photonix-demo`: `Recreate`, the image pinned by digest
+  (`PHOTONIX_IMAGE`, validated), `LOW_MEMORY=1`, requests 3Gi/500m and limits 4Gi/3 CPU on the existing
+  node pool, the `photonix` database on the shared Postgres (primary, not the pooler), Redis DB 4,
+  Ingress/TLS and a `photos` CNAME, Secrets for the identity and the B2 key, a 300Gi `/data` PVC
+  (`photonix_data_size`), and a suspended restic restore CronJob (optional `--host`/`--path`, fails on
+  an empty restore). Deviations: everything sits behind `PHOTONIX_ENABLED` (default false), so an
+  unrelated whole-root apply after the merge creates nothing before M10; replicas come from `.env`
+  (`PHOTONIX_REPLICAS`), so the restore procedure (replicas 0, apply, run the job, replicas 1, apply)
+  isn't undone by its own apply; the B2 buckets aren't managed in that repo, so the abort-incomplete-
+  multipart lifecycle rule is a manual M10 step. Targeted plan, with the module on: 11 to add, 1 to
+  change (the shared Postgres Cluster gains the `photonix` managed role, which CNPG reconciles without
+  a restart), 0 to destroy. The additions outside the `photonix` namespace are the DNS record and the
+  database objects in `postgres`. One lens round (A, B and D with the KB lessons), then a fix round.
 
 ---
 
 ## 0. Open questions (ask before implementing)
 
-- [ ] **Decision needed:** What hostname does the founder's instance use? — **Default:**
+- [x] **Decision needed:** What hostname does the founder's instance use? — **Default:**
       `photos.epixstudios.co.uk`; any other name only changes M10's Terraform variables.
-- [ ] **Decision needed:** Where does analysis of 8 TB run? The demo plan measured the object
+- [x] **Decision needed:** Where does analysis of 8 TB run? The demo plan measured the object
       classifier at 2.6–2.7 GB RSS per process and more than 5 GiB for a full default layout
       (`docs/plans/demo-memory.md`, Progress log M5), and the cluster's cx33 nodes have 8 GB
       shared with other services. — **Default:** a dedicated autoscaled node with at least
       16 GB for the `photonix` pod, `LOW_MEMORY=1`, all classifiers on; a smaller node means
       turning the object classifier off for the import and running it afterwards.
-- [ ] **Decision needed:** The AWS budget is $25/month with a freeze offer at $75. Deep Archive
+- [x] **Decision needed:** The AWS budget is $25/month with a freeze offer at $75. Deep Archive
       for 8 TB is about $8/month (price from memory, verify on the AWS pricing page in M10).
       Raise the budget, and does the backup IAM user join `s3_freeze_users`? — **Default:**
       budget to $40; the backup user joins the freeze list, since a freeze only pauses new
       backup writes.
-- [ ] **Decision needed:** How many photos are in the 8 TB? Nobody knows until the first year
+- [x] **Decision needed:** How many photos are in the 8 TB? Nobody knows until the first year
       is restored, and it sizes the derivative storage (three JPEGs per photo). — **Default:**
       measure after the first year in M10 and record bytes per photo in the Progress log; no
       design change unless derivatives exceed 15% of original bytes.
@@ -62,7 +273,8 @@ silently implement something else.
 
 **Goal:** a library can keep its originals and derivatives in an S3-compatible bucket as age
 ciphertext, with the app serving everything from an empty local disk, and the founder's 8 TB is
-imported from restic into Backblaze B2 (EU), deep-verified, and copied to AWS Deep Archive.
+imported from restic into Backblaze B2 (EU) and deep-verified; the restic repository in the US B2
+account stays as the second copy.
 
 **Non-goals:**
 
@@ -112,9 +324,13 @@ imported from restic into Backblaze B2 (EU), deep-verified, and copied to AWS De
 | **Checksums** | Every `PhotoFile` gets `sha256` of the plaintext. Remote clients are built with `request_checksum_calculation='when_required'` and `response_checksum_validation='when_required'` unless the location overrides it, because S3-compatible providers differ on the newer checksum headers. |
 | **Deletes on object storage** | `delete()` removes every version of a key, because B2 keeps hidden versions that still bill. Only `storage_fsck --delete-orphans` and `migrate_library_storage --delete-source` delete objects in this plan. |
 | **Legacy S3 stubs** | `LibraryPath.s3_access_key_id`, `s3_secret_key` and `url` are dropped. `createLibrary` rejects `backend_type` other than `'Lo'`. |
-| **Second copy** | A nightly epix-infra CronJob runs `rclone copy` of `*/originals/` and `*/manifest/` from the B2 bucket to an S3 bucket in the `DEEP_ARCHIVE` class. It never deletes at the destination. Derivatives are not copied; they can be rebuilt. |
+| **Second copy** | No AWS copy (founder, 2026-12-21, §0 answer c). The existing restic repository in the separate US-region B2 account is the second copy and is kept after import. Derivatives are not backed up; they can be rebuilt. |
 | **Sequencing** | `ml-improvement` ([#518](https://github.com/photonixapp/photonix/issues/518)) merges to master before this branch is cut (M0). It rewrites the classifier, thumbnail and supervisord code this plan changes, and it means CLIP embeddings are computed during the one-off 8 TB analysis. |
-| **Done** | All 8 TB imported, `storage_fsck --deep` clean for the library, and the Deep Archive copy complete. Deleting the restic repo afterwards is the founder's separate decision. |
+| **Done** | All 8 TB imported and `storage_fsck --deep` clean for the library. The restic repo is kept as the second copy. |
+| **Hostname** (§0, 2026-12-21) | `photos.epixstudios.co.uk`. |
+| **Analysis node** (§0, 2026-12-21) | The `photonix` pod runs on the existing node pool, no dedicated node. So the object classifier is off during bulk imports (`LOW_MEMORY=1`) and run afterwards; requests and limits in M9 fit a cx33 node shared with other services. |
+| **AWS** (§0, 2026-12-21) | Dropped. No Deep Archive bucket, IAM user, budget change or rclone CronJob; the restic repo in the US B2 account is the second copy (see *Second copy*). |
+| **Photo count and first import** (§0, 2026-12-21) | Deferred: the NAS holding the full library is not mounted. The initial import is `/home/damian/damian-xps/photos_to_import` (1.4 GB, a mixed JPEG/raw/GIF folder on the founder's machine), copied to the instance's scratch volume in M10. Bytes per photo and derivative overhead are measured on it; the 15% derivative threshold still applies when the full library is imported. |
 | **Tests** | Unit tests use `moto` for S3. One manual smoke run against a real B2 bucket closes M9. A CI matrix against a self-hosted S3 server is in §7 (MinIO's community edition was archived in 2026, so it would be Garage or SeaweedFS). |
 
 ---
@@ -480,10 +696,10 @@ against the `epix-infra` repo, not this one.
       `master` (PR #519, 2026-12-20), so this branch starts from it.
 - [ ] The `20260719` model files from `MODELS_HOSTING.md` are hosted and listed in
       `https://photonix.org/models.json` (on 2026-12-20 it still only had the old versions).
-- [ ] Create a Backblaze B2 account in the EU Central region, a private bucket for the
+- [x] Create a Backblaze B2 account in the EU Central region, a private bucket for the
       founder's instance and a small second bucket for development, with one bucket-scoped
       application key each. Note the S3 endpoint and region shown for the bucket.
-- [ ] Hand the development bucket's endpoint, bucket name and key to the implementing session
+- [x] Hand the development bucket's endpoint, bucket name and key to the implementing session
       through the dev stack's environment file, not the repository.
 
 **Done when:** `master` contains `ml-improvement`, and `aws s3 ls --endpoint-url <endpoint>
@@ -493,7 +709,7 @@ s3://<dev bucket>` succeeds with the development key.
 
 **Model:** session — encryption, key handling and upload integrity are the parts §6 flags.
 
-- [ ] Install the reference `age` release (v1.4.0 or newer: `age`, `age-keygen`,
+- [x] Install the reference `age` release (v1.4.0 or newer: `age`, `age-keygen`,
       `age-inspect`) in `docker/Dockerfile.prd`, `docker/Dockerfile.dev` and
       `docker/Dockerfile.ml` (the classification sidecar image added in #519), downloaded by
       version with its SHA-256 checked in the Dockerfile. Before writing `crypto.py`, confirm in
@@ -503,21 +719,21 @@ s3://<dev bucket>` succeeds with the development key.
       file); bytes of overhead on a 10 KB and a 64 MB file; seconds for 100 encrypts and 100
       decrypts of a 10 KB file. If 100 small decrypts take more than 2 seconds, stop and raise
       it: the thumbnail fetch path (§4.5) depends on this being cheap.
-- [ ] Add `boto3` and (test only) `moto[s3]` to `requirements.txt`, pinned to the current
+- [x] Add `boto3` and (test only) `moto[s3]` to `requirements.txt`, pinned to the current
       releases; confirm `pip check` is clean in the dev image.
-- [ ] `photonix/storage/backends.py`: `ObjectInfo`, `LocalBackend`, `S3Backend`, `get_backend`
+- [x] `photonix/storage/backends.py`: `ObjectInfo`, `LocalBackend`, `S3Backend`, `get_backend`
       per §4.2. `S3Backend` builds its client with `endpoint_url`, `region_name`,
       `Config(s3={'addressing_style': ...}, request_checksum_calculation=...,
       response_checksum_validation=...)`. `put_file` sends `ContentMD5` on single PUTs up to
       `STORAGE_MULTIPART_THRESHOLD` and uses multipart above. `delete` removes every version.
-- [ ] `photonix/storage/crypto.py` per §4.2, plus the settings in §4.2 in `web/settings.py` and
+- [x] `photonix/storage/crypto.py` per §4.2, plus the settings in §4.2 in `web/settings.py` and
       `web/test_settings.py` (a fixed test identity in test settings only).
-- [ ] `StorageNotConfigured` raised with the message
+- [x] `StorageNotConfigured` raised with the message
       `PHOTONIX_STORAGE_IDENTITY is not set. Generate one with: python manage.py generate_storage_identity`
       and that one-line command, which prints a new `AGE-SECRET-KEY-PQ-1...` and its recipient.
       A classic `AGE-SECRET-KEY-1...` value is rejected with
       `PHOTONIX_STORAGE_IDENTITY must be a post-quantum age identity (AGE-SECRET-KEY-PQ-1...).`
-- [ ] Tests in `tests/test_storage_backends.py` and `tests/test_storage_crypto.py` (pattern:
+- [x] Tests in `tests/test_storage_backends.py` and `tests/test_storage_crypto.py` (pattern:
       `tests/test_thumbnails.py`): round trip on both backends with `moto`; prefix is applied
       and never doubled; delete removes all versions on a versioned bucket; a truncated or
       bit-flipped age file fails to decrypt and leaves no partial output; a file encrypted for
@@ -532,18 +748,25 @@ s3://<dev bucket>` succeeds with the development key.
 
 **Model:** session — the migration and the delete-on-missing-file guards protect existing data.
 
-- [ ] Migration per §4.1: `StorageLocation`, the `LibraryPath`, `Library` and `PhotoFile`
+- [x] Migration per §4.1: `StorageLocation`, the `LibraryPath`, `Library` and `PhotoFile`
       changes, data step setting `storage_state='L'`; reverse restores the dropped columns
       empty. Register `StorageLocation` in `photos/admin.py` with `secret_access_key_enc`
       excluded from the form and list.
-- [ ] Guards per §4.4: `cleanup_orphaned_photofiles` (`db.py:297`), the sibling cleanup in
+- [x] Guards per §4.4: `cleanup_orphaned_photofiles` (`db.py:297`), the sibling cleanup in
       `record_photo` (`db.py:194`), `delete_all_photos`, and the `createLibrary` rejection with
       the exact error string (`schema.py:1286-1295`); remove the S3 arguments from the
       mutation input and from `ui/src/lib/onboarding/graphql.ts` and `types.ts` so the client
       still type-checks.
-- [ ] Commands per §4.7: `create_storage_location`, `test_storage_location`,
+- [x] `ensure_library_keys` (`crypto.py`) generates keys at most once per library: a
+      conditional `UPDATE … WHERE age_recipient = ''` (or `select_for_update`), then re-read,
+      and callers encrypt only to the recipient read back from the database. Two concurrent
+      first calls otherwise each generate a pair and the loser's objects are encrypted to a
+      recipient whose identity is never stored. Note `VersionedModel.save`
+      (`common/models.py`) drops `update_fields`, so don't rely on it. Test it with two calls
+      racing on a real `Library`.
+- [x] Commands per §4.7: `create_storage_location`, `test_storage_location`,
       `attach_library_storage`, `export_library_key`.
-- [ ] Tests in `tests/test_storage_setup.py`: migration leaves existing rows `'L'`; a
+- [x] Tests in `tests/test_storage_setup.py`: migration leaves existing rows `'L'`; a
       `PhotoFile` in state `V` with a non-existent `path` survives `housekeeping`; a local one
       with a missing file is still removed (today's behaviour); `createLibrary` with `'S3'`
       returns the error; the secret never appears in command output, admin HTML or any GraphQL
@@ -557,19 +780,19 @@ bucket prints success and leaves no object behind.
 
 **Model:** session — the state machine decides when a source file may be deleted.
 
-- [ ] Refactor `record_photo` (`db.py:38`) so metadata extraction and photo grouping are shared
+- [x] Refactor `record_photo` (`db.py:38`) so metadata extraction and photo grouping are shared
       and a remote variant creates the row per §4.3 step 2; local callers and their results
       must be unchanged (`tests/test_organise.py` and the watcher tests are the guard).
-- [ ] `import_photos` handles a remote library per §4.3, with `--delete-after-import`, sha256
+- [x] `import_photos` handles a remote library per §4.3, with `--delete-after-import`, sha256
       de-duplication and logical-path collision renaming.
-- [ ] `store_original` in `photonix/storage/library.py` and the `storage_processor` command
+- [x] `store_original` in `photonix/storage/library.py` and the `storage_processor` command
       with its supervisord program; states move `S` → `U` → `V` exactly as in §2 "Upload
       integrity", and a failed upload leaves the row in `S` with the task failed and retried by
       `requeue_stuck_tasks`.
-- [ ] Raw and thumbnail tasks for remote files per §4.3: raw JPEG to scratch, three derivatives
+- [x] Raw and thumbnail tasks for remote files per §4.3: raw JPEG to scratch, three derivatives
       generated and uploaded, `derivatives_stored_version` set.
-- [ ] The spool sweep per §4.3, including the rule that nothing is deleted before `V`.
-- [ ] Tests in `tests/test_storage_ingest.py` with `moto`: a JPEG and a raw file imported end
+- [x] The spool sweep per §4.3, including the rule that nothing is deleted before `V`.
+- [x] Tests in `tests/test_storage_ingest.py` with `moto`: a JPEG and a raw file imported end
       to end leave one original object and three derivative objects each, all age files;
       importing the same bytes twice creates one `PhotoFile`; a simulated PUT failure keeps the
       source file and the `S` state; a size mismatch on HEAD keeps `U` and the source; the
@@ -582,7 +805,7 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 ### M4 — Read paths: analysis, thumbnails, downloads, cache
 
-- [ ] `analysis_source` used by `classifiers/runners.py:54-61` and `classifiers/face/model.py:293`
+- [x] `analysis_source` used by `classifiers/runners.py:54-61` and `classifiers/face/model.py:293`
       (and whatever `ml-improvement` added that reads `base_image_path`, including CLIP); local
       files keep the exact path they get today. A spool or scratch path is used only if it
       exists on this machine, so the optional `photonix-ml` sidecar container (README "Running
@@ -590,13 +813,13 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
       scratch volume, falls back to fetching the 3840 copy with its own cache. Add a test that
       runs a classifier with `SCRATCH_DIR` and the cache pointed at empty directories while
       `spool_path` is set.
-- [ ] `get_thumbnail` (`thumbnails.py:63`) for remote files: cache hit, else
+- [x] `get_thumbnail` (`thumbnails.py:63`) for remote files: cache hit, else
       `ensure_derivative_local`, else regenerate from the source named in §4.3.
-- [ ] Thumbnail fallback and download per §4.5: the fetch view, `photo_download`, both nginx
+- [x] Thumbnail fallback and download per §4.5: the fetch view, `photo_download`, both nginx
       configs, the `ENV=test` stand-in, and `Photo.download_url`.
-- [ ] `photoFileMetadata` behaviour for remote files per §4.5.
-- [ ] Cache pruning in `housekeeping` per §4.5.
-- [ ] Tests in `tests/test_storage_serving.py`: with the cache directory emptied, a thumbnail
+- [x] `photoFileMetadata` behaviour for remote files per §4.5.
+- [x] Cache pruning in `housekeeping` per §4.5.
+- [x] Tests in `tests/test_storage_serving.py`: with the cache directory emptied, a thumbnail
       URL for a remote photo returns the JPEG and re-creates the cache file; two concurrent
       requests fetch the object once; download returns bytes identical to the imported file
       with the original file name; pruning removes old remote files, never a local library's
@@ -608,15 +831,15 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 ### M5 — Zoom cap and "Load original"
 
-- [ ] `tile_source` and its use in `photo_tile` (`views.py:134`); `Photo.tileMaxDimension` and
+- [x] `tile_source` and its use in `photo_tile` (`views.py:134`); `Photo.tileMaxDimension` and
       the `loadOriginal` mutation per §4.6, with a `for_user` authorisation test in
       `tests/test_authorization.py`.
-- [ ] `PhotoViewer.tsx` derives zoom level and maximum scale from `tileMaxDimension`
+- [x] `PhotoViewer.tsx` derives zoom level and maximum scale from `tileMaxDimension`
       (`:29`, `:82`); local photos must behave as before (`ui/e2e/tile-zoom.spec.ts` is the guard).
-- [ ] Toolbar button, pending state and failure toast with the strings in §4.6, in
+- [x] Toolbar button, pending state and failure toast with the strings in §4.6, in
       `ui/src/components/photo-detail/PhotoToolbar.tsx`, following the existing button pattern
       there.
-- [ ] e2e test in `ui/e2e/tile-zoom.spec.ts`: a remote photo larger than 3840 px shows the
+- [x] e2e test in `ui/e2e/tile-zoom.spec.ts`: a remote photo larger than 3840 px shows the
       button and stops zooming at the cap; after clicking, the button disappears and deeper
       tiles load; a local photo never shows the button.
 
@@ -627,12 +850,12 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 **Model:** session — these are the tools that prove nothing was lost.
 
-- [ ] `storage_fsck` per §4.7, including `--deep` and `--delete-orphans`.
-- [ ] `storage_manifest` per §4.7 and its nightly call from `housekeeping`.
-- [ ] `export_library` per §4.7.
-- [ ] `docs/storage.md`: setup, threat model (a hosted operator can read photos; self-host if
+- [x] `storage_fsck` per §4.7, including `--deep` and `--delete-orphans`.
+- [x] `storage_manifest` per §4.7 and its nightly call from `housekeeping`.
+- [x] `export_library` per §4.7.
+- [x] `docs/storage.md`: setup, threat model (a hosted operator can read photos; self-host if
       that matters), key backup, and recovery with only `rclone` and `age`.
-- [ ] Tests in `tests/test_storage_fsck.py`: fsck reports a deleted object, a truncated object,
+- [x] Tests in `tests/test_storage_fsck.py`: fsck reports a deleted object, a truncated object,
       an orphan and a row stuck in `U`, each with a non-zero exit; `--deep` catches an object
       replaced by another valid age file; the manifest decrypts with the library identity and
       lists every object; a recovery test rebuilds the original tree from a `moto` bucket using
@@ -646,10 +869,10 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 **Model:** session — it moves existing users' only copy of their photos.
 
-- [ ] Local → remote per §4.7, resumable, with `--dry-run` printing counts and bytes.
-- [ ] Remote → local and remote → remote per §4.7.
-- [ ] `--delete-source` only after the destination copy is verified, per file.
-- [ ] Tests in `tests/test_storage_migrate.py`: each direction leaves tags and analysis rows
+- [x] Local → remote per §4.7, resumable, with `--dry-run` printing counts and bytes.
+- [x] Remote → local and remote → remote per §4.7.
+- [x] `--delete-source` only after the destination copy is verified, per file.
+- [x] Tests in `tests/test_storage_migrate.py`: each direction leaves tags and analysis rows
       untouched and every file readable; killing the command halfway and re-running finishes
       without duplicates; a library that is half local and half remote serves every thumbnail;
       without `--delete-source` no source file or object is removed.
@@ -659,13 +882,13 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 ### M8 — Real-provider smoke test and operator docs
 
-- [ ] Run M3's ten-file import, M4's empty-cache walkthrough, `storage_fsck --deep` and
+- [x] Run M3's ten-file import, M4's empty-cache walkthrough, `storage_fsck --deep` and
       `export_library` against the B2 development bucket; record object counts, bytes stored,
       and seconds per file in the Progress log.
-- [ ] Confirm on B2 that deleting a key leaves no hidden version (`aws s3api
+- [x] Confirm on B2 that deleting a key leaves no hidden version (`aws s3api
       list-object-versions`), and that the `when_required` checksum default uploads cleanly;
       record what `when_supported` does there.
-- [ ] README "Storage" section linking `docs/storage.md`, and the new environment variables in
+- [x] README "Storage" section linking `docs/storage.md`, and the new environment variables in
       `docker/docker-compose.example.yml` as commented lines, for both the `photonix` service
       and the commented `photonix-ml` sidecar (it needs `PHOTONIX_STORAGE_IDENTITY` too, but
       not the photo or raw volumes for remote libraries).
@@ -676,19 +899,15 @@ on the B2 development library.
 
 ### M9 — `epix-infra` changes (PR only, not applied)
 
-- [ ] `apps/photonix/` module modelled on `apps/photonix-demo/main.tf`: Deployment with the
+- [x] `apps/photonix/` module modelled on `apps/photonix-demo/main.tf`: Deployment with the
       image pinned by digest, database on the shared Postgres, Redis, the §0 hostname,
       `PHOTONIX_STORAGE_IDENTITY` and the B2 key as Secrets, a scratch volume for `/data`
       sized for one restored year plus caches, resource requests per the §0 node answer.
-- [ ] A Deep Archive bucket and a write-only IAM user following `s3/main.tf:159-190`, block
-      public access, versioning off; the budget and `s3_freeze_users` changes per §0.
-- [ ] A nightly CronJob running `rclone copy --immutable` of `*/originals/**` and
-      `*/manifest/**` from B2 to that bucket with `--s3-storage-class DEEP_ARCHIVE`.
-- [ ] A suspended Job template that runs `restic restore --include <year path>` from the US B2
+- [x] A suspended Job template that runs `restic restore --include <year path>` from the US B2
       repository into `/data/import/<year>` on the scratch volume.
 
-**Verify:** the attached `terraform plan` shows only additions in the `photonix` namespace, the
-new bucket and IAM user, and the budget change.
+**Verify:** the attached `terraform plan` shows only additions in the `photonix` namespace.
+(The Deep Archive bucket, IAM user, budget change and rclone CronJob were dropped by §0 answer c.)
 **Done when:** the PR is open with that plan and nothing has been applied.
 
 ### M10 — Production rollout
@@ -701,14 +920,14 @@ new bucket and IAM user, and the budget change.
 - [ ] Create the location and library on the instance (`create_storage_location`,
       `attach_library_storage`), run `export_library_key` and store the output next to the
       instance identity. Do not import anything before both keys are stored.
-- [ ] First year: restore one year with the restic Job, `import_photos --delete-after-import`,
+- [ ] First import: copy `/home/damian/damian-xps/photos_to_import` (§2 *Photo count and first
+      import*) to `/data/import/initial` on the scratch volume, `import_photos --delete-after-import`,
       wait for tasks to drain, then check: timeline and search work; delete the pod and confirm
       everything loads from an empty cache; a downloaded original matches `sha256sum` of the
-      restic file; on a laptop, recover one file with only `rclone`, `age` and the stored key,
+      source file; on a laptop, recover one file with only `rclone`, `age` and the stored key,
       following `docs/storage.md`. Record photos, bytes, derivative bytes and hours taken.
-- [ ] Remaining years, one at a time, watching scratch volume usage and B2 spend after each.
-- [ ] When all years are in: `storage_fsck --deep` exits 0; the Deep Archive bucket's object
-      count and total bytes match the originals and manifests in B2.
+- [ ] When the NAS is available: the remaining library, one restic year at a time, watching scratch volume usage and B2 spend after each.
+- [ ] When all years are in: `storage_fsck --deep` exits 0.
 - [ ] Back-out, at any point before the restic repo is deleted: the restic repository is
       untouched by this plan and remains the source of truth; scale the Deployment to 0 and
       delete the B2 bucket to stop spend. First-hour watch after each import starts: pod
@@ -716,7 +935,7 @@ new bucket and IAM user, and the budget change.
 - [ ] Close out per `ticket-update` (card to Released) and `plan-implement` §3 (archive the plan).
 
 **Done when:** the founder's instance serves the whole library from B2, `storage_fsck --deep`
-is clean, the Deep Archive copy is complete, and both keys are stored outside the cluster.
+is clean, the restic repository is still intact, and both keys are stored outside the cluster.
 
 ---
 
@@ -755,9 +974,10 @@ is clean, the Deep Archive copy is complete, and both keys are stored outside th
   accepted for v1.
 - **Unencrypted locations.** `encrypted=False` goes through the same fetch-and-cache path, so it
   works, but it gets only one test (round trip in M3). Accepted for v1.
-- **Deep Archive is a last resort.** Restoring 8 TB takes hours to days and about $700 in
-  egress (from memory). It protects against losing the B2 account or bucket, not against
-  day-to-day mistakes.
+- **The second copy is the restic repo, not a live replica.** It is in a separate B2 account
+  and region, so it protects against losing the EU account or bucket, but files imported only
+  from `photos_to_import` (not in restic) have no second copy until replica locations (§7) or a
+  new restic snapshot cover them.
 - **Half-migrated libraries.** Read paths decide per file, and M7 tests a mixed library.
 - **`ml-improvement` moves the code.** §3 line numbers are from before the merge (#519); every
   box names the function as well as the line.
@@ -778,8 +998,8 @@ Follow-up slices, each a ticket in its own right:
   server), CI against Garage or SeaweedFS, migration guide. Depends on the settings UI.
 - **Hosted storage** — quotas and usage per library (#258), provisioning libraries into a
   shared instance-wide location, tenant deletion by prefix, CDN. Depends on this plan.
-- **Replica locations** — the app writes each original to a second location, replacing the
-  rclone CronJob. Depends on this plan.
+- **Replica locations** — the app writes each original to a second location, giving a
+  second copy without restic. Depends on this plan.
 - **Cold tier** — a second originals location with a storage class, archive-after-N-days, and
   a restore flow for classes that are not instant. Depends on replica locations.
 - **Index an existing bucket in place** — read-only originals left as plain files. Depends on

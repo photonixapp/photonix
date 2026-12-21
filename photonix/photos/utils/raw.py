@@ -8,6 +8,7 @@ from pathlib import Path
 from PIL import Image
 
 from django.conf import settings
+from django.utils import timezone
 from photonix.photos.models import Photo, PhotoFile, Task
 from photonix.web.utils import logger
 
@@ -27,6 +28,22 @@ NON_RAW_MIMETYPES = [
 ]
 
 
+def remote_raw_already_handled(photo_file):
+    """True for a remote file whose raw conversion needs no further work.
+
+    Either the conversion has been done, or the spool is already swept
+    (cleared once the original and every derivative are safely stored).
+    Queueing process_raw for such a file would only fail on the missing spool
+    file and leave its parent task, and so the photo's other files, stuck.
+    """
+    from photonix.photos.utils.thumbnails import THUMBNAILER_VERSION
+
+    if not photo_file.is_remote:
+        return False
+    return bool(photo_file.raw_processed) or (
+        not photo_file.spool_path and photo_file.derivatives_stored_version >= THUMBNAILER_VERSION)
+
+
 def ensure_raw_processing_tasks():
     for task in Task.objects.filter(type='ensure_raw_processed', status='P').order_by('created_at'):
         photo_id = task.subject_id
@@ -41,7 +58,7 @@ def ensure_raw_processed(photo_id, task):
 
     for photo_file in photo.files.all():
         # TODO: Make raw photo detection better
-        if photo_file.mimetype not in NON_RAW_MIMETYPES:
+        if photo_file.mimetype not in NON_RAW_MIMETYPES and not remote_raw_already_handled(photo_file):
             has_raw_photos = True
             Task(type='process_raw', subject_id=photo_file.id, parent=task, library=photo_file.photo.library).save()
 
@@ -60,15 +77,32 @@ def process_raw_task(photo_file_id, task):
     if not task.claim():
         return  # Another processor replica claimed this task first
     photo_file = PhotoFile.objects.get(id=photo_file_id)
-    output_path, version, process_params, external_version = generate_jpeg(photo_file.path)
+    remote = photo_file.is_remote
+    if remote and remote_raw_already_handled(photo_file):
+        # Converted already, or swept: nothing to do
+        task.complete(next_type='generate_thumbnails', next_subject_id=photo_file.photo.id)
+        return
+    if remote:
+        # The original is read from where it was spooled, and the JPEG lives
+        # in scratch only
+        if not photo_file.spool_path or not os.path.isfile(photo_file.spool_path):
+            task.failed(f'Spool file for PhotoFile {photo_file.id} is missing')
+            return
+        output_path, version, process_params, external_version = generate_jpeg(photo_file.spool_path)
+    else:
+        output_path, version, process_params, external_version = generate_jpeg(photo_file.path)
 
     if not output_path:
         task.failed('Could not generate JPEG')
         return
 
-    if not os.path.isdir(settings.PHOTO_RAW_PROCESSED_DIR):
-        os.mkdir(settings.PHOTO_RAW_PROCESSED_DIR)
-    destination_path = Path(settings.PHOTO_RAW_PROCESSED_DIR) / str('{}.jpg'.format(photo_file.id))
+    if remote:
+        destination_path = Path(photo_file.scratch_raw_path)
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        if not os.path.isdir(settings.PHOTO_RAW_PROCESSED_DIR):
+            os.mkdir(settings.PHOTO_RAW_PROCESSED_DIR)
+        destination_path = Path(settings.PHOTO_RAW_PROCESSED_DIR) / str('{}.jpg'.format(photo_file.id))
     shutil.move(output_path, str(destination_path))
 
     photo_file.raw_processed = True
@@ -81,7 +115,15 @@ def process_raw_task(photo_file_id, task):
         photo_file.width = width
         photo_file.height = height
 
-    photo_file.save()
+    if remote:
+        # A full save() could write a stale storage_state or spool_path back
+        # over the upload's progress made while the conversion ran
+        PhotoFile.objects.filter(pk=photo_file.pk).update(
+            raw_processed=True, raw_version=version, raw_external_params=process_params,
+            raw_external_version=external_version, width=photo_file.width, height=photo_file.height,
+            updated_at=timezone.now())
+    else:
+        photo_file.save()
 
     task.complete(next_type='generate_thumbnails', next_subject_id=photo_file.photo.id)
 

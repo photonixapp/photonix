@@ -6,6 +6,7 @@ Thumbnail and original-download URLs are deliberately not covered here: they
 are protected by unguessable per-photo uuid4 capability URLs instead of
 session authorization.
 """
+import json
 from pathlib import Path
 
 import pytest
@@ -386,3 +387,30 @@ def test_anonymous_user_cannot_read_or_mutate(victim):
     get_graphql_errors(response)
     victim['photo'].refresh_from_db()
     assert victim['photo'].star_rating is None
+
+
+def test_cannot_load_original_of_another_users_photo(victim, attacker_client):
+    from photonix.photos.models import Task
+
+    mutation = """
+        mutation loadOriginal($photoId: ID!) {
+            loadOriginal(photoId: $photoId) { ok pending tileMaxDimension }
+        }
+    """
+    response = attacker_client.post_graphql(mutation, {'photoId': str(victim['photo'].id)})
+    get_graphql_errors(response)
+    assert not Task.objects.filter(type='load_original').exists()
+
+    # The owner's own photo is fine (a local photo has nothing to load)
+    owner = ApiClient(user=victim['user'])
+    content = get_graphql_content(owner.post_graphql(mutation, {'photoId': str(victim['photo'].id)}))
+    assert content['data']['loadOriginal']['ok'] is True
+
+
+def test_photo_tile_max_dimension_is_not_exposed_across_libraries(victim, attacker_client):
+    query = """
+        query photo($id: UUID!) { photo(id: $id) { tileMaxDimension } }
+    """
+    response = attacker_client.post_graphql(query, {'id': str(victim['photo'].id)})
+    content = json.loads(response.content.decode('utf8'))
+    assert not (content.get('data') or {}).get('photo')

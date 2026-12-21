@@ -1,15 +1,18 @@
 import os
 import shutil
+from datetime import datetime
 from hashlib import md5
 from io import BytesIO
 
 from PIL import Image
+from redis_lock import Lock
 
-from photonix.photos.models import LibraryPath
-from photonix.photos.utils.db import record_photo
+from photonix.photos.models import LibraryPath, PhotoFile
+from photonix.photos.utils.db import record_photo, record_remote_photo
 from photonix.photos.utils.fs import (determine_destination,
                                       find_new_file_name, mkdir_p)
 from photonix.photos.utils.metadata import get_datetime
+from photonix.photos.utils.redis import redis_connection
 
 
 SYNOLOGY_THUMBNAILS_DIR_NAME = '/@eaDir'
@@ -156,6 +159,132 @@ def import_photos_from_dir(orig, library, move=False):
 
     if imported or were_duplicates:
         print('\n{} PHOTOS IMPORTED\n{} WERE DUPLICATES\n{} WERE BAD'.format(imported, were_duplicates, were_bad))
+
+
+def find_new_logical_path(library_id, logical_path):
+    '''Like find_new_file_name, but a remote file's name is free when no
+    PhotoFile in the library has it, not when no file exists on disk.'''
+    counter = 1
+    fn, extension = os.path.splitext(logical_path)
+    attempt = logical_path
+    while PhotoFile.objects.filter(photo__library_id=library_id, path=attempt).exists():
+        attempt = '{}_{}{}'.format(fn, counter, extension)
+        counter += 1
+    return attempt
+
+
+def remote_import_lock(library_id):
+    # auto_renewal keeps the lock for as long as one file takes but lets it
+    # expire if the process is killed
+    return Lock(redis_connection, f'remote_import_{library_id}', expire=60, auto_renewal=True)
+
+
+def _import_one_remote_file(filepath, fn, library, sha256, delete_after_import):
+    '''
+    Record one file in a remote library. Must be called with the library's
+    remote import lock held. Returns 'imported', 'bad', 'duplicate'
+    or 'duplicate_pending'.
+    '''
+    # This path is the source of another row that has not been swept yet and
+    # that row is for different bytes (the file was replaced since): taking it
+    # would put two rows on one source file, and the sweep of either could
+    # delete the other's only copy
+    if PhotoFile.objects.filter(spool_path__in=[filepath, os.path.realpath(filepath)]).exclude(sha256=sha256).exists():
+        print('SKIPPED (PATH IS STILL RECORDED AS THE SOURCE OF A DIFFERENT FILE; the storage processor releases it once that file is stored, then import again)  {}'.format(filepath))
+        return 'bad'
+
+    existing = PhotoFile.objects.filter(photo__library=library, sha256=sha256).first()
+    if existing:
+        same_file = bool(existing.spool_path) and os.path.exists(existing.spool_path) and os.path.samefile(existing.spool_path, filepath)
+        if delete_after_import and existing.storage_state == 'V' and not same_file:
+            from photonix.storage.library import source_safe_to_delete, verified_object_present
+            # The hash was taken before the lock: the helper hashes again now,
+            # and refuses if another row (any library) still needs this file
+            try:
+                safe = (verified_object_present(existing)
+                        and source_safe_to_delete(filepath, sha256, existing.bytes))
+            except Exception as e:
+                print('Could not verify the stored copy of {}: {}'.format(filepath, e))
+                safe = False
+            if safe:
+                try:
+                    os.remove(filepath)
+                except FileNotFoundError:
+                    pass  # the sweep removed it in the meantime
+                print('DUPLICATE (DELETED FROM SOURCE)  {}'.format(filepath))
+                return 'duplicate'
+            print('DUPLICATE  {}'.format(filepath))
+            return 'duplicate_pending'
+        print('DUPLICATE  {}'.format(filepath))
+        if delete_after_import and not same_file:
+            # The stored copy is not verified yet, so this file may still be needed
+            return 'duplicate_pending'
+        return 'duplicate'
+
+    t = get_datetime(filepath)
+    if not t:
+        # Same fallback as the metadata reader: the file's own date
+        t = datetime.fromtimestamp(os.stat(filepath).st_mtime)
+    logical_path = '%02d/%02d/%02d/%s' % (t.year, t.month, t.day, fn)
+    logical_path = find_new_logical_path(library.id, logical_path)
+
+    photo = record_remote_photo(filepath, library, logical_path, sha256, delete_source=delete_after_import)
+    if photo:
+        print('IMPORTED  {} -> {}'.format(filepath, logical_path))
+        return 'imported'
+    return 'bad'
+
+
+def import_photos_to_remote_library(orig, library, delete_after_import=False):
+    '''
+    Import every file under `orig` into a library kept in object storage.
+
+    Nothing is copied: each file is hashed, recorded in state 'S' with its
+    own path as the spool, and queued for upload. The source is deleted
+    later, by the storage processor, only if delete_after_import is set and
+    only once the upload is verified. A file whose bytes are already in the
+    library is skipped; its source is deleted (with the flag) only when the
+    existing copy is itself verified and is not this very file.
+    '''
+    from photonix.storage.library import sha256_file
+
+    imported = 0
+    were_duplicates = 0
+    were_bad = 0
+    pending_duplicates = 0
+
+    for r, d, f in os.walk(orig):
+        if SYNOLOGY_THUMBNAILS_DIR_NAME in r:
+            continue
+        d.sort()
+        for fn in sorted(f):
+            filepath = os.path.abspath(os.path.join(r, fn))
+            if blacklisted_type(fn):
+                were_bad += 1
+                continue
+
+            sha256 = sha256_file(filepath)
+
+            # One import at a time per library from the duplicate check to the
+            # new row: otherwise two runs could both find the bytes or the
+            # logical path free and each create a row for them. Hashing stays
+            # outside the lock because it is the slow part.
+            with remote_import_lock(library.id):
+                outcome = _import_one_remote_file(filepath, fn, library, sha256, delete_after_import)
+            if outcome == 'imported':
+                imported += 1
+            elif outcome == 'bad':
+                were_bad += 1
+            elif outcome == 'duplicate':
+                were_duplicates += 1
+            elif outcome == 'duplicate_pending':
+                were_duplicates += 1
+                pending_duplicates += 1
+
+    print('\n{} PHOTOS IMPORTED\n{} WERE DUPLICATES\n{} WERE BAD'.format(imported, were_duplicates, were_bad))
+    if pending_duplicates:
+        print('{} DUPLICATES KEPT: their stored copy is not verified yet, import again later with --delete-after-import'.format(pending_duplicates))
+    return imported, were_duplicates, were_bad
 
 
 def import_photos_in_place(library_path, quiet=True):

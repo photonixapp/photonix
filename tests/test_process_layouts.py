@@ -10,7 +10,7 @@ DEFAULT_PROGRAMS = {
     'classification_face_detection_processor', 'classification_style_processor',
     'classification_object_processor', 'classification_event_processor',
     'rescan_photos_periodically', 'classification_clip_processor',
-    'retrain_clip_similarity_index', 'housekeeping_periodically',
+    'retrain_clip_similarity_index', 'housekeeping_periodically', 'storage_processor',
 }
 
 
@@ -52,10 +52,10 @@ def test_include_paths_exist():
             assert Path(local(inc)).is_file(), inc
 
 
-def test_default_layout_has_the_nineteen_programs():
+def test_default_layout_has_the_twenty_programs():
     progs = programs_local(SYSTEM / 'supervisord.conf')
     assert set(progs) == DEFAULT_PROGRAMS
-    assert len(progs) == 19
+    assert len(progs) == 20
 
 
 def test_core_layout_has_no_classification_programs():
