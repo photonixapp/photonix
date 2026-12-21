@@ -227,7 +227,6 @@ STORAGE_IDENTITY = os.environ.get('PHOTONIX_STORAGE_IDENTITY', '').strip()
 SCRATCH_DIR = os.environ.get('SCRATCH_DIR', str(Path(DATA_DIR) / 'scratch'))
 DERIVATIVE_CACHE_MAX_BYTES = int(os.environ.get('DERIVATIVE_CACHE_MAX_BYTES', 20 * 1024 ** 3))
 SCRATCH_ORIGINALS_MAX_BYTES = int(os.environ.get('SCRATCH_ORIGINALS_MAX_BYTES', 5 * 1024 ** 3))
-STORAGE_WORKERS = int(os.environ.get('STORAGE_WORKERS', 4))
 # Objects up to this size are sent with one PutObject, larger ones as multipart
 STORAGE_MULTIPART_THRESHOLD = int(os.environ.get('STORAGE_MULTIPART_THRESHOLD', 128 * 1024 ** 2))
 

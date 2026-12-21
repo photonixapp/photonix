@@ -57,7 +57,7 @@ silently implement something else.
   into memory per worker — size `STORAGE_WORKERS` with that in mind in M3. The ml image's age
   step wasn't built (host disk full); its block is byte-identical to prd's, which built.
 - 2026-12-21 — M2: migration `0023_object_storage`, `StorageLocation` admin, §4.4 guards, the
-  four §4.7 commands, race-safe `ensure_library_keys` — commit COMMIT_M2. Implemented on Sonnet
+  four §4.7 commands, race-safe `ensure_library_keys` — commit `92ba2119`. Implemented on Sonnet
   (founder instruction for all code-writing agents) despite the `Model: session` line; four
   session-model lenses plus a confirmation backed it. Live check on `epix-photonix-dev`:
   `test_storage_location` passed and `list_object_versions` on its prefix showed 0 versions and
@@ -77,6 +77,37 @@ silently implement something else.
   `photos_photofile` under an exclusive lock (slow on a big DB) and the dropped columns break
   old pods, so use the `Recreate` strategy. Deleting a library whose own location is in use
   is likely blocked by `PROTECT` (fails safe; not changed).
+- 2026-12-21 — M3: remote ingest (`photonix/storage/library.py`, `storage_processor`,
+  `record_remote_photo`, remote `import_photos` with `--delete-after-import`, raw/derivative
+  tasks, spool sweep) — commit COMMIT_M3. Implemented on Sonnet (founder instruction) despite
+  `Model: session`; four lenses and four confirmation rounds, each of which found another way a
+  source could be deleted, now all closed. Live check on `epix-photonix-dev`, re-run on the final code:
+  10 files (7 JPEG, 3 DNG) → 10 rows `V`, 0 failed tasks, source folder empty, 40 objects, prefix then emptied.
+  The final source-delete rule, one helper (`source_safe_to_delete` / `_check_source`) used by
+  both the sweep and the duplicate branch: the row is `V` with its object HEAD-verified; no other
+  row in any library still depends on the file (not `V`, or `V` but derivatives not current or a
+  `process_raw` pending/started/failed), matched by name, sha256 or size and then compared by
+  string, realpath and device/inode (symlinks, hardlinks, local `L` rows); a fresh size+sha256
+  re-hash matches; the dependency check runs again after the hash. Deviations: migration `0024`
+  adds `PhotoFile.delete_source` (the sweep runs in another process) and `stored_multipart`
+  (verify method recorded at upload, not re-derived from the current threshold); uploads hash
+  and encrypt one staged copy, so the bytes stored are the bytes hashed; remote imports take a
+  per-library `redis_lock` around dedup and logical-path choice; spool paths are stored as
+  realpath; a `V` row whose spool now holds other bytes keeps the file and releases the path; the
+  sweep walks rows by id past skipped ones with a 60 s in-memory backoff; failed `store_original`
+  tasks requeue after 1 h, started after 24 h; `storage_processor` clears its own stale
+  `scratch/tmp/store-orig-*` on start; `STORAGE_WORKERS` defaults to cpu/4 (min 1, `LOW_MEMORY`
+  1) via `worker_count`, not a fixed 4, and left `settings.py`; `/data/scratch` is created in
+  the init service of all three compose files; undated files fall back to mtime;
+  `--delete-after-import` on a local library exits 1; `import_photos` rejects abbreviated flags;
+  `SavePhotoFileRotation` updates only its field. For later milestones: swept files have no
+  local base image, so M4's `analysis_source` must land before any real import and must cover
+  the `photonix-ml` sidecar (no spool or scratch mounts there); a thumbnail-version bump on a
+  swept file needs M4's fetch-back; multipart verification needs the instance identity in
+  `storage_processor`, at odds with §4.2's "ingest workers hold no secret key" (fails safe:
+  >128 MiB stays `U`); add a B2 lifecycle rule aborting incomplete multipart uploads (M8/M9);
+  M10's import staging must sit outside `SCRATCH_DIR`. When two libraries import one path, the
+  file goes once both rows are swept-ready if either asked for deletion (tested).
 
 ---
 
@@ -613,19 +644,19 @@ bucket prints success and leaves no object behind.
 
 **Model:** session — the state machine decides when a source file may be deleted.
 
-- [ ] Refactor `record_photo` (`db.py:38`) so metadata extraction and photo grouping are shared
+- [x] Refactor `record_photo` (`db.py:38`) so metadata extraction and photo grouping are shared
       and a remote variant creates the row per §4.3 step 2; local callers and their results
       must be unchanged (`tests/test_organise.py` and the watcher tests are the guard).
-- [ ] `import_photos` handles a remote library per §4.3, with `--delete-after-import`, sha256
+- [x] `import_photos` handles a remote library per §4.3, with `--delete-after-import`, sha256
       de-duplication and logical-path collision renaming.
-- [ ] `store_original` in `photonix/storage/library.py` and the `storage_processor` command
+- [x] `store_original` in `photonix/storage/library.py` and the `storage_processor` command
       with its supervisord program; states move `S` → `U` → `V` exactly as in §2 "Upload
       integrity", and a failed upload leaves the row in `S` with the task failed and retried by
       `requeue_stuck_tasks`.
-- [ ] Raw and thumbnail tasks for remote files per §4.3: raw JPEG to scratch, three derivatives
+- [x] Raw and thumbnail tasks for remote files per §4.3: raw JPEG to scratch, three derivatives
       generated and uploaded, `derivatives_stored_version` set.
-- [ ] The spool sweep per §4.3, including the rule that nothing is deleted before `V`.
-- [ ] Tests in `tests/test_storage_ingest.py` with `moto`: a JPEG and a raw file imported end
+- [x] The spool sweep per §4.3, including the rule that nothing is deleted before `V`.
+- [x] Tests in `tests/test_storage_ingest.py` with `moto`: a JPEG and a raw file imported end
       to end leave one original object and three derivative objects each, all age files;
       importing the same bytes twice creates one `PhotoFile`; a simulated PUT failure keeps the
       source file and the `S` state; a size mismatch on HEAD keeps `U` and the source; the

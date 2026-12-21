@@ -340,6 +340,8 @@ class PhotoFile(UUIDModel, VersionedModel):
     stored_bytes = models.BigIntegerField(null=True, blank=True, help_text='Size of the stored object')
     spool_path = models.CharField(max_length=1024, blank=True, help_text='Local source while it exists')
     derivatives_stored_version = models.PositiveIntegerField(default=0)  # THUMBNAILER_VERSION once all derivatives are uploaded
+    stored_multipart = models.BooleanField(default=False, help_text='The object was uploaded as a multipart upload (so only a full read-back verifies it)')
+    delete_source = models.BooleanField(default=False, help_text='Delete the spool file once the original is verified (import --delete-after-import)')
     thumbnailed_version = models.PositiveIntegerField(default=0)  # Version from photos.utils.thumbnails.THUMBNAILER_VERSION at time of generating the required thumbnails declared in settings.THUMBNAIL_SIZES
     raw_processed = models.BooleanField(default=False)
     raw_version = models.PositiveIntegerField(null=True)
@@ -370,9 +372,19 @@ class PhotoFile(UUIDModel, VersionedModel):
     def base_image_path(self):
         from photonix.photos.utils.raw import NON_RAW_MIMETYPES
 
+        if self.is_remote:
+            # Raw conversions live in scratch only; a non-raw original is
+            # read from where it was spooled until the sweep clears it
+            if self.mimetype not in NON_RAW_MIMETYPES:
+                return self.scratch_raw_path
+            return self.spool_path
         if self.mimetype not in NON_RAW_MIMETYPES:
             return str(Path(settings.PHOTO_RAW_PROCESSED_DIR) / str('{}.jpg'.format(self.id)))
         return self.path
+
+    @property
+    def scratch_raw_path(self):
+        return str(Path(settings.SCRATCH_DIR) / 'raw' / '{}.jpg'.format(self.id))
 
 
 SOURCE_CHOICES = (

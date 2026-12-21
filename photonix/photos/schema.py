@@ -59,8 +59,9 @@ class PhotoTagType(DjangoObjectType):
 class PhotoFileType(DjangoObjectType):
     class Meta:
         model = PhotoFile
-        # spool_path is a server-side filesystem path.
-        exclude = ('spool_path',)
+        # spool_path is a server-side filesystem path; the other two are
+        # internal object storage bookkeeping.
+        exclude = ('spool_path', 'delete_source', 'stored_multipart')
 
 
 class CustomNode(graphene.Node):
@@ -1862,8 +1863,12 @@ class SavePhotoFileRotation(graphene.Mutation):
 
         if photo_file_id and rotation in [0, 90, 180, 270]:
             photofile_obj = PhotoFile.objects.for_user(info.context.user).get(id=photo_file_id)
+            # Only this column: a full save() would write back whatever
+            # storage_state / spool_path this instance read, over the
+            # progress of a remote file's upload pipeline
+            PhotoFile.objects.filter(pk=photofile_obj.pk).update(
+                user_rotation=rotation, updated_at=timezone.now())
             photofile_obj.user_rotation = rotation
-            photofile_obj.save()
 
             # Queue re-classification with delay for debouncing
             queue_reclassification_for_photo(photofile_obj.photo)
