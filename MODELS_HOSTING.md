@@ -7,9 +7,14 @@ can differ byte-for-byte from the hashes recorded below when tool versions
 differ; models.json must always carry the hashes of the files actually
 uploaded.
 
-Weights are NOT committed to git. The files below need uploading to the
-models server (photonix.org / epixstudios filer mirrors) and adding to
-`models.json` before this branch ships. Everything was generated or fetched
+**Hosted 2026-12-21** on the epixstudios.co.uk filer
+(`photonix/models/<model>/20260719/`) from a `make build-models` run, and
+listed in https://photonix.org/models.json (photonix-website PR #33). The
+style and object ONNX files in that run differ byte-for-byte from the July
+hashes below (newer converter tools; parity re-checked); models.json holds
+the hashes of the hosted files.
+
+Weights are NOT committed to git. Everything was generated or fetched
 reproducibly — commands referenced per section. All version numbers are
 `20260719`.
 
