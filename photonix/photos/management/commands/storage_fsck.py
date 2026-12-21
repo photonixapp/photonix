@@ -6,7 +6,7 @@ from photonix.storage.integrity import (ORPHAN_GRACE, QUARANTINE_MIN_DAYS, SHOW_
                                         purge_quarantine)
 from photonix.storage.library import StorageError, is_remote_library
 
-from ._storage_helpers import NoAbbrevMixin, get_library
+from ._storage_helpers import NoAbbrevMixin, get_library, get_location
 
 
 TITLES = {
@@ -36,6 +36,10 @@ class Command(NoAbbrevMixin, BaseCommand):
                             help='With --delete-orphans: also quarantine objects a retained manifest lists but no database row refers to (they otherwise never go, and keep their manifests from rotating). Use after deliberately deleting remote photos (delete_all_photos --include-remote). Still needs --yes and the 24 hour grace; reversible until purged. UNSAFE right after a database restore: check the list first')
         parser.add_argument('--purge-quarantine-older-than', type=int, metavar='DAYS',
                             help=f'Permanently delete quarantined objects whose date folder is more than DAYS old (minimum {QUARANTINE_MIN_DAYS}; dry run unless --yes). Check _quarantine of a recovery first after any database restore')
+        parser.add_argument('--location', metavar='ID_OR_NAME',
+                            help='With --purge-quarantine-older-than: purge the quarantine of this storage location only, '
+                                 'whether or not the library still uses it (what migrate_library_storage --delete-source left '
+                                 'in the old location after a move to local disk or to another location)')
         parser.add_argument('--yes', action='store_true', help='Really quarantine the orphans listed, or purge the quarantine')
         parser.add_argument('--resume-after', metavar='PHOTOFILE_ID',
                             help='Skip rows up to this photofile id (rows are checked in id order); continues an aborted run')
@@ -44,7 +48,12 @@ class Command(NoAbbrevMixin, BaseCommand):
 
     def handle(self, *args, **options):
         library = get_library(options['library'])
-        if not is_remote_library(library):
+        purge_location = None
+        if options['location']:
+            if options['purge_quarantine_older_than'] is None:
+                raise CommandError('--location only applies with --purge-quarantine-older-than')
+            purge_location = get_location(options['location'])
+        if purge_location is None and not is_remote_library(library):
             raise CommandError(f'Library {library.name!r} has no object storage attached')
         purge_days = options['purge_quarantine_older_than']
         if purge_days is not None:
@@ -53,7 +62,7 @@ class Command(NoAbbrevMixin, BaseCommand):
             if purge_days < QUARANTINE_MIN_DAYS:
                 raise CommandError(f'--purge-quarantine-older-than must be at least {QUARANTINE_MIN_DAYS} days')
             try:
-                would, purged, failed = purge_quarantine(library, purge_days, confirm=options['yes'])
+                would, purged, failed = purge_quarantine(library, purge_days, confirm=options['yes'], location=purge_location)
             except QuarantineError as e:
                 raise CommandError(str(e))
             except Exception as e:

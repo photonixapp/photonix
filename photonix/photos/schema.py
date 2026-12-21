@@ -61,7 +61,7 @@ class PhotoFileType(DjangoObjectType):
         model = PhotoFile
         # spool_path is a server-side filesystem path; the other two are
         # internal object storage bookkeeping.
-        exclude = ('spool_path', 'delete_source', 'stored_multipart')
+        exclude = ('spool_path', 'delete_source', 'stored_multipart', 'migration_source_path', 'migration_owned')
 
 
 class CustomNode(graphene.Node):

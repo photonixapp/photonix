@@ -116,6 +116,91 @@ below once.
   second under `_collisions/<photofile id>/`; unsafe stored paths go under `_unsafe-paths/`.
   It works on file systems without hard links (exFAT, FAT, SMB).
 
+## Moving a library: `migrate_library_storage`
+
+```
+migrate_library_storage <library> --to <storage location id or name> [--delete-source] [--dry-run]
+migrate_library_storage <library> --to local:/absolute/directory [--delete-source] [--dry-run]
+migrate_library_storage <library> --to local                       # back out, see below
+```
+
+Directions:
+
+- **Local to remote** (`--to <location>` on a library with local files): each file is hashed, given
+  its logical path (`YYYY/MM/DD/name`), uploaded encrypted, verified, and its derivatives are
+  stored. Tags and analysis are not touched.
+- **Remote to local** (`--to local:/dir`; not inside the thumbnail, cache, scratch or raw-conversion
+  directories or another library's folder): each original is fetched, decrypted, written under the
+  directory at its logical path (never replacing an existing file: a taken name gets `_1`, `_2`, ...),
+  checked against its sha256 and only then flipped to a local file. When no remote file is left the
+  library's store path becomes the directory. The directory's path can be at most 128 characters.
+- **Remote to remote** (`--to <other location>`): the encrypted objects are copied as they are,
+  verified, and the library is repointed. The two locations must be different storage: the command
+  refuses a destination that is the same bucket and prefix, the library's derivatives location, or
+  another spelling of the same bucket (it writes a test object through the destination and looks for
+  it through the old location).
+
+`--dry-run` prints counts and bytes and changes nothing.
+
+**Resumable.** Everything is per file and idempotent. If the command is interrupted (or stops, see
+below), run the same command again: it continues from the files not done. A library that is part way
+(some files local, some in object storage) works normally: thumbnails and downloads are decided per
+file. While it is part way, the watcher stops watching the old folder (it is a bucket path now),
+and new imports go to object storage.
+
+**Copy first, delete later.** Without `--delete-source` nothing is removed: not a local file, not an
+object. The usual way is to migrate, check the library (`storage_fsck --deep`, browse it), and then run
+the same command again with `--delete-source`. That second run removes the sources of the files the
+first run moved, under the rules below. For local to remote the original path of every moved file is
+kept on its database row (`migration_source_path`) for that. For remote to remote the old location is
+remembered until the old copies are dealt with, so a re-run also copies anything that an upload still
+running against the old location wrote after the switch. **Keep the old storage location (its record
+and working keys) until a `--delete-source` run has finished.** If it is gone or its keys fail, the
+command stops and names it; restore it, or run with `--abandon-old-location --yes` to forget it
+(nothing is deleted there, and its copies are then never moved to quarantine).
+
+**`--delete-source` rules.** A source goes only when its copy is verified and durable, one file at a
+time:
+
+- local file (local to remote): the row is verified in the bucket (HEAD, size), its derivatives are
+  stored, no other row uses the file, and the file is re-hashed right before it is removed. A run
+  without the flag clears the intent again, so a killed `--delete-source` run followed by a plain run
+  removes nothing.
+- bucket object (remote to local and remote to remote): the object is never deleted outright. It is
+  moved to the library's quarantine (`<library id>/quarantine/<YYYYMMDD>/...`, a server-side copy that
+  is checked, then the delete), the same step `storage_fsck` uses. It stays recoverable until
+  `storage_fsck <library> --purge-quarantine-older-than DAYS --yes` removes it. For remote to remote the
+  quarantine is in the OLD bucket, which `storage_fsck` no longer lists once the library points at the new
+  one: purge it with `storage_fsck <library> --location <old location id or name>
+  --purge-quarantine-older-than DAYS [--yes]` (same 30 day minimum), which lists that location's
+  `<library id>/quarantine/` directly. The same works after remote to local.
+- a file restored to local disk: the file and its directories are fsynced, then the file is read
+  back from the disk (not from memory) and its sha256 must equal the row's, both before the row is
+  flipped and again just before the object is quarantined. A network share may still answer from its
+  own client cache; for the strongest check run `storage_fsck` against the share after the move, or
+  verify with `sha256sum` from another machine before the delete run.
+- remote to remote: the old objects are moved only when every file of the library is present at the
+  new location (size, and the ETag when both are single-part objects, otherwise the object is
+  downloaded and hashed once per run, then only HEADed) and no file is still in state S or U. If one is
+  missing nothing is moved, the next run copies it again.
+
+**Backout.** `--to local` (no directory) puts files that this command had started to move (state S
+or U, original still on disk and byte-identical) back as ordinary local files at their original path.
+Files already uploaded stay in object storage; `--to local:/dir` restores those too. If every file
+is local again and the library's path still points at the bucket, run `--to local:<the old folder>` once to
+turn it back into a local path.
+
+**Outages.** The command stops (exit code 1, counts printed) when the backend reports an outage or
+10 files fail in a row. Local to remote does not start moving the next file while uploads are failing.
+Fix the cause and run it again.
+
+**Leftovers.** Raw files keep the converted JPEG that was made for them (local to remote seeds the
+remote conversion from it; remote to local converts again with the ordinary raw task). The old local
+directory stays as it is, including empty subdirectories. Remote to local leaves the manifests in
+the bucket. Staging directories (`.photonix-migrate-<library id>-*` and `.*.photonix-migrate-partial`
+in the target, `migrate-*` in the scratch directory) from a killed run are removed by the next run
+or the housekeeping prune.
+
 ## Recovery with only rclone and age
 
 You need [age](https://github.com/FiloSottile/age) v1.3.0 or newer (the key type is

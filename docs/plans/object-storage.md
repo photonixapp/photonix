@@ -166,7 +166,7 @@ silently implement something else.
   task type — a harness note, not a defect; a release restarts every process.)
 - 2026-12-21 — M6: integrity tools — `storage_fsck` (`--deep`, `--delete-orphans`), `storage_manifest`
   and its nightly `housekeeping` call, `export_library`, `docs/storage.md` and
-  `system/recover_library.sh` — commit COMMIT_M6. Three lenses (C with mutation testing) plus three
+  `system/recover_library.sh` — commit `943c36e1`. Three lenses (C with mutation testing) plus three
   confirmation rounds. Live check: `storage_fsck --deep` on the `objstore-qa` remote library (14 files,
   14 originals re-hashed) exits 0. Deviations, all toward never losing a photo: `--delete-orphans`
   quarantines instead of deleting — a verified server-side copy to `<lib>/quarantine/<YYYYMMDD>/…`,
@@ -186,6 +186,25 @@ silently implement something else.
   `_unmapped/` and `_quarantine/`, supports plain locations, and refuses manifest paths that would
   escape the restore dir; `import_photos --library` takes an id or a name. Known: `--deep` at 8 TB
   is a long run (resumable); derivatives are checked for presence, not size.
+- 2026-12-21 — M7: `migrate_library_storage` — local → remote, remote → local and remote → remote,
+  resumable, `--dry-run` with counts and bytes, `--delete-source` — commit `COMMIT_M7`. Four lenses
+  (C with two mutation runs, 60 then 27 mutants) plus four fix and confirmation rounds. Deviations,
+  all toward never losing a photo: migration `0025` adds `PhotoFile.migration_source_path` and
+  `migration_owned`, written in the same conditional update that flips a row to S, so a later
+  `--delete-source` run (or a back-out to local) knows the original path; a back-out uses it only
+  when it is still the same file. `--delete-source` removes a local source only after a HEAD at the
+  current location and a fresh re-hash (the spool sweep's own check), and is skipped for the run
+  when an unfinished remote → remote move did not verify cleanly; in remote → remote and remote →
+  local moves the old objects are quarantined (as fsck does), not deleted, after every row's new
+  copy is downloaded and hashed (single-part ETag match where possible) and re-checked; the old
+  location stays recorded until that finishes, and a missing or broken old location stops the
+  command unless `--abandon-old-location --yes`; `storage_fsck --location` purges quarantine left
+  in a location the library no longer uses; a canary write proves the destination first;
+  `--to local:` refuses the thumbnail, scratch, raw-processed and cache folders and other
+  libraries' folders; derivatives whose encryption flag differs from the originals are refused;
+  the watcher's library-path check needs a path separator; `Photo.download_url` falls back to
+  `/download/<id>/` outside every local library folder. Thumbnail generation for libraries that are
+  half local, half remote fixed in `thumbnails.py`.
 
 ---
 
@@ -811,10 +830,10 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 **Model:** session — it moves existing users' only copy of their photos.
 
-- [ ] Local → remote per §4.7, resumable, with `--dry-run` printing counts and bytes.
-- [ ] Remote → local and remote → remote per §4.7.
-- [ ] `--delete-source` only after the destination copy is verified, per file.
-- [ ] Tests in `tests/test_storage_migrate.py`: each direction leaves tags and analysis rows
+- [x] Local → remote per §4.7, resumable, with `--dry-run` printing counts and bytes.
+- [x] Remote → local and remote → remote per §4.7.
+- [x] `--delete-source` only after the destination copy is verified, per file.
+- [x] Tests in `tests/test_storage_migrate.py`: each direction leaves tags and analysis rows
       untouched and every file readable; killing the command halfway and re-running finishes
       without duplicates; a library that is half local and half remote serves every thumbnail;
       without `--delete-source` no source file or object is removed.

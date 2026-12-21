@@ -32,10 +32,13 @@ def generate_thumbnails_for_photo(photo, task):
             task.failed(f'Photo instance does not exist with id={photo}')
             return
 
-    remote_files = [photo_file for photo_file in photo.files.all() if photo_file.is_remote]
+    files = list(photo.files.all())
+    remote_files = [photo_file for photo_file in files if photo_file.is_remote]
     if remote_files:
         # Files kept in object storage get every derivative made now, while
-        # the original is still on local disk, and uploaded
+        # the original is still on local disk, and uploaded. A file whose
+        # derivatives are already stored is skipped, so a repeat run uploads
+        # nothing
         try:
             generate_remote_derivatives(remote_files)
         except (FileNotFoundError, IndexError):
@@ -44,6 +47,18 @@ def generate_thumbnails_for_photo(photo, task):
         except Exception as e:
             task.failed(f'Storing derivatives of photo {photo.id} failed: {type(e).__name__}: {e}')
             return
+        # A photo can have local and remote files at once (a library part way
+        # through migrate_library_storage): the local ones are thumbnailed too
+        for photo_file in files:
+            if photo_file.is_remote:
+                continue
+            for thumbnail in settings.THUMBNAIL_SIZES:
+                if thumbnail[4]:  # Required from the start
+                    try:
+                        get_thumbnail(photo_file=photo_file, width=thumbnail[0], height=thumbnail[1], crop=thumbnail[2], quality=thumbnail[3], force_regenerate=True, force_accurate=thumbnail[5])
+                    except (FileNotFoundError, IndexError):
+                        task.failed()
+                        return
     else:
         for thumbnail in settings.THUMBNAIL_SIZES:
             if thumbnail[4]:  # Required from the start

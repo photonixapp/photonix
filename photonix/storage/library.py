@@ -84,6 +84,7 @@ def object_key(library_id, role, photo_file_id, size=None, encrypted=True):
 
 STAGING_PREFIX_ORIGINAL = 'store-orig-'
 STAGING_PREFIX_DERIVATIVE = 'store-deriv-'
+STAGING_PREFIX_MIGRATE = 'migrate-'
 
 
 def _staging_dir(prefix=STAGING_PREFIX_ORIGINAL):
@@ -502,7 +503,7 @@ STAGING_PREFIX_FETCH = 'fetch-'
 # Plaintext staging of storage_fsck --deep and of the manifest writer
 STAGING_PREFIX_FSCK = 'fsck-'
 STAGING_PREFIX_MANIFEST = 'manifest-'
-LEFTOVER_PREFIXES = ('.fetch-', 'fetch-', STAGING_PREFIX_FSCK, STAGING_PREFIX_MANIFEST)
+LEFTOVER_PREFIXES = ('.fetch-', 'fetch-', STAGING_PREFIX_FSCK, STAGING_PREFIX_MANIFEST, STAGING_PREFIX_MIGRATE)
 FETCH_PARTIAL_PREFIX = '.fetch-'
 FETCH_LOCK_SECONDS = 120
 # How long a request waits for another process fetching the same object

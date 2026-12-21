@@ -288,7 +288,16 @@ class Photo(UUIDModel, VersionedModel):
         # Local files outside /data are served from the /photos/ prefix
         # (LibraryPath.url, which used to override it, has been removed).
         library_url = '/photos/'
-        library_path = self.library.get_library_path_store().path or '/data/photos/'
+        # The library's local folder that holds this file. A library part way
+        # through migrate_library_storage has a bucket name as its store path,
+        # which says nothing about where a local file lives; a file outside
+        # every local folder (e.g. after a back-out) has no /photos/ URL.
+        store = self.library.get_library_path_store()
+        candidates = [store.path or '/data/photos/'] if store.backend_type == 'Lo' else []
+        candidates += [p.path for p in self.library.paths.filter(backend_type='Lo').order_by('-path') if p.path]
+        library_path = next((c for c in candidates if path.startswith(c.rstrip('/') + '/')), None)
+        if library_path is None:
+            return '/download/{}/'.format(self.id)
         return path.replace(library_path, library_url)
 
     @property
@@ -342,6 +351,8 @@ class PhotoFile(UUIDModel, VersionedModel):
     derivatives_stored_version = models.PositiveIntegerField(default=0)  # THUMBNAILER_VERSION once all derivatives are uploaded
     stored_multipart = models.BooleanField(default=False, help_text='The object was uploaded as a multipart upload (so only a full read-back verifies it)')
     delete_source = models.BooleanField(default=False, help_text='Delete the spool file once the original is verified (import --delete-after-import)')
+    migration_source_path = models.CharField(max_length=1024, blank=True, default='', help_text='migrate_library_storage: the local file this row came from, kept until that source is removed or the row is local again')
+    migration_owned = models.BooleanField(default=False, help_text='migrate_library_storage moved this row to object storage (so a later run may finish or back out its source)')
     thumbnailed_version = models.PositiveIntegerField(default=0)  # Version from photos.utils.thumbnails.THUMBNAILER_VERSION at time of generating the required thumbnails declared in settings.THUMBNAIL_SIZES
     raw_processed = models.BooleanField(default=False)
     raw_version = models.PositiveIntegerField(null=True)

@@ -415,16 +415,23 @@ def _quarantine_object(backend, library, key, now):
     backend.delete(key)
 
 
-def purge_quarantine(library, older_than_days, confirm=False, now=None):
+def purge_quarantine(library, older_than_days, confirm=False, now=None, location=None):
     """Permanently delete quarantine objects whose date folder is more than `older_than_days`
     old (at least QUARANTINE_MIN_DAYS). Dry run unless `confirm`. Returns (would_purge, purged,
-    failed): lists of keys, and "key: error" strings. Nothing else ever deletes from quarantine/."""
+    failed): lists of keys, and "key: error" strings. Nothing else ever deletes from quarantine/.
+
+    With `location`, only that StorageLocation's `<library id>/quarantine/` is listed, directly
+    (the library's own locations are not consulted): that is how the quarantine a
+    migrate_library_storage left in a location the library no longer uses is purged."""
     if older_than_days < QUARANTINE_MIN_DAYS:
         raise QuarantineError(f'--purge-quarantine-older-than must be at least {QUARANTINE_MIN_DAYS} days')
     now = now or timezone.now()
     today = (now.astimezone(dt_timezone.utc) if now.tzinfo else now).date()
-    originals_location, derivatives_location = library_locations(library)
-    locations = {originals_location.id: originals_location, derivatives_location.id: derivatives_location}
+    if location is not None:
+        locations = {location.id: location}
+    else:
+        originals_location, derivatives_location = library_locations(library)
+        locations = {originals_location.id: originals_location, derivatives_location.id: derivatives_location}
     would, purged, failed = [], [], []
     for location in locations.values():
         backend = get_backend(location)
