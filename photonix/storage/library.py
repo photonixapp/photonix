@@ -510,6 +510,9 @@ BREAKER_SECONDS = 60  # a backend-wide outage window per StorageLocation
 LEFTOVER_SECONDS = 3600
 # A failed fetch_original task is run again by the next visit after this long
 FETCH_ORIGINAL_RETRY_SECONDS = 60
+# Longest side of the working copy that remote tiles are cut from until the
+# original is loaded
+WORKING_COPY_SIZE = 3840
 
 
 class StorageUnavailable(StorageError):
@@ -761,8 +764,12 @@ def process_fetch_original_task(photo_file_id, task):
     task.complete()
 
 
-def request_original(photo_file):
+def request_original(photo_file, task_type='fetch_original', ready=None):
     """Ask for the original of a verified remote file without waiting for it.
+
+    `task_type` is 'fetch_original' (a download) or 'load_original' (deep-zoom
+    tiles; also converts a raw). `ready` says whether the thing wanted is
+    already on this machine (default: the original itself).
 
     Returns (path, state): ('ready') when it is on this machine already,
     otherwise None with 'pending' (a fetch_original task is queued or running;
@@ -773,18 +780,18 @@ def request_original(photo_file):
     from datetime import timedelta
     from photonix.photos.models import Task
 
-    path = cached_original(photo_file)
+    path = (ready or cached_original)(photo_file)
     if path:
         return path, 'ready'
-    task = (Task.objects.filter(type='fetch_original', subject_id=photo_file.id)
+    task = (Task.objects.filter(type=task_type, subject_id=photo_file.id)
             .order_by('-created_at').first())
     if task is None:
         try:
-            first = redis_connection.set(f'storage_fetch_original_queue_{photo_file.id}', '1', nx=True, ex=10)
+            first = redis_connection.set(f'storage_{task_type}_queue_{photo_file.id}', '1', nx=True, ex=10)
         except Exception:
             first = True
         if first:
-            Task(type='fetch_original', subject_id=photo_file.id,
+            Task(type=task_type, subject_id=photo_file.id,
                  library=photo_file.photo.library).save()
         return None, 'pending'
     if task.status in ('P', 'S', 'D', 'M'):
@@ -796,6 +803,99 @@ def request_original(photo_file):
     Task.objects.filter(pk=task.pk, status=task.status).update(
         status='P', started_at=None, finished_at=None, updated_at=now)
     return None, 'pending'
+
+
+# --- Deep-zoom tiles (M5) ---------------------------------------------------
+
+def full_resolution_file(photo_file):
+    """Path of the full-resolution image of a remote file if it is on this
+    machine, else None: a JPEG for a raw (the original itself can't be tiled),
+    the original for anything else."""
+    if _is_raw(photo_file):
+        raw_jpeg = photo_file.scratch_raw_path
+        if os.path.isfile(raw_jpeg) and os.path.getsize(raw_jpeg) > 0:
+            return raw_jpeg
+        return None
+    return cached_original(photo_file)
+
+
+def _full_dimension(photo_file):
+    return max(photo_file.width or 0, photo_file.height or 0)
+
+
+def _working_copy_dimension(photo_file):
+    full = _full_dimension(photo_file)
+    return min(WORKING_COPY_SIZE, full) if full else WORKING_COPY_SIZE
+
+
+def tile_max_dimension(photo_file):
+    """Largest side, in pixels, of the image tiles are cut from. Never touches
+    the bucket: a remote file is at working-copy resolution until its original
+    has been loaded."""
+    if not photo_file.is_remote or full_resolution_file(photo_file):
+        return _full_dimension(photo_file) or None
+    return _working_copy_dimension(photo_file)
+
+
+def tile_source(photo_file):
+    """(path, largest side in pixels) of the image to cut tiles from.
+
+    Local files: `base_image_path`, as always. Remote files: the full-resolution
+    image if it is on this machine, else the cached 3840 working copy (fetched
+    on a miss; it is a few MB, unlike an original). Raises StorageError if
+    there is no source and StorageUnavailable if the bucket can't be reached.
+    """
+    if not photo_file.is_remote:
+        return photo_file.base_image_path, _full_dimension(photo_file)
+    full = full_resolution_file(photo_file)
+    if full:
+        return full, _full_dimension(photo_file)
+    size = derivative_size(WORKING_COPY_SIZE, WORKING_COPY_SIZE, 'contain', 75)
+    path = ensure_derivative_local(photo_file, size) if size else None
+    if not path:
+        raise StorageError(f'No tile source for PhotoFile {photo_file.id}: no local file and no working copy in the bucket')
+    return path, _working_copy_dimension(photo_file)
+
+
+def process_load_original_task(photo_file_id, task):
+    """Fetch the original for deep zoom; a raw is also converted to the scratch
+    JPEG that tiles are cut from (this can take tens of seconds)."""
+    from photonix.photos.models import PhotoFile
+
+    if not task.claim():
+        return
+    try:
+        photo_file = PhotoFile.objects.get(id=photo_file_id)
+    except PhotoFile.DoesNotExist:
+        task.failed(f'PhotoFile instance does not exist with id={photo_file_id}')
+        return
+    try:
+        original = ensure_original_local(photo_file)
+        if _is_raw(photo_file) and not full_resolution_file(photo_file):
+            from photonix.photos.utils.raw import generate_jpeg
+
+            converted, *_ = generate_jpeg(original)
+            if not converted:
+                raise StorageError(f'Could not convert the raw original of PhotoFile {photo_file.id}')
+            destination = Path(photo_file.scratch_raw_path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            partial = destination.with_name(f'.{destination.name}.{uuid.uuid4().hex}.partial')
+            try:
+                shutil.move(str(converted), str(partial))
+                os.replace(partial, destination)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(partial)
+    except Exception as e:
+        task.failed(f'Loading original of PhotoFile {photo_file_id} failed: {type(e).__name__}: {e}')
+        return
+    task.complete()
+
+
+def request_load_original(photo_file):
+    """Queue loading the original for deep zoom. Returns (path, state) as
+    `request_original` does."""
+    return request_original(photo_file, task_type='load_original', ready=full_resolution_file)
 
 
 def queue_regeneration(photo_file):
@@ -886,6 +986,9 @@ def _pinned(path):
     A second hard link in SCRATCH_DIR/tmp keeps the data alive. Where a link
     can't be made (another filesystem, a read-only scratch) the path itself is
     used, as it always was.
+
+    The shared scratch raw JPEG is written by the raw processor and by
+    process_load_original_task, so readers pin it too.
     """
     link = None
     try:
@@ -979,7 +1082,7 @@ def _cache_files(root, depth):
                 continue
 
 
-def _remote_rows(batch):
+def _remote_rows(batch, swept_only=False):
     from photonix.photos.models import PhotoFile
 
     ids = {}
@@ -991,9 +1094,11 @@ def _remote_rows(batch):
             continue
     states = {}
     if ids:
-        for pk, state, version in PhotoFile.objects.filter(id__in=list(ids)).exclude(
-                storage_state='L').values_list('id', 'storage_state', 'derivatives_stored_version'):
-            states[str(pk)] = (state, version)
+        for pk, state, version, spool in PhotoFile.objects.filter(id__in=list(ids)).exclude(
+                storage_state='L').values_list('id', 'storage_state', 'derivatives_stored_version', 'spool_path'):
+            # With swept_only, a row that still has its spool is not
+            # deletable (reported as 'spooled'); its file still counts
+            states[str(pk)] = ('spooled' if swept_only and spool else state, version)
     for path, st in batch:
         stem = os.path.splitext(os.path.basename(path))[0]
         try:
@@ -1004,7 +1109,7 @@ def _remote_rows(batch):
             yield path, st, states[key][0], states[key][1]
 
 
-def _scan_remote(root, depth):
+def _scan_remote(root, depth, swept_only=False):
     """Stream (path, stat, state, derivatives_stored_version) for the files
     under `root` that belong to a remote PhotoFile, looking rows up in
     batches so no directory is held in memory."""
@@ -1012,13 +1117,13 @@ def _scan_remote(root, depth):
     for item in _cache_files(root, depth):
         batch.append(item)
         if len(batch) >= PRUNE_BATCH:
-            yield from _remote_rows(batch)
+            yield from _remote_rows(batch, swept_only)
             batch = []
     if batch:
-        yield from _remote_rows(batch)
+        yield from _remote_rows(batch, swept_only)
 
 
-def _prune_directory(root, depth, max_bytes, now):
+def _prune_directory(root, depth, max_bytes, now, swept_only=False):
     """Trim one cache directory to max_bytes; returns (files removed, bytes freed).
 
     Only files whose name (without extension) is the id of a remote PhotoFile
@@ -1036,11 +1141,11 @@ def _prune_directory(root, depth, max_bytes, now):
     from photonix.photos.utils.thumbnails import THUMBNAILER_VERSION
 
     root = os.path.realpath(root)
-    total = sum(st.st_size for _, st, _, _ in _scan_remote(root, depth))
+    total = sum(st.st_size for _, st, _, _ in _scan_remote(root, depth, swept_only))
     removed = freed = 0
     while total > max_bytes:
         deletable = ((max(st.st_atime, st.st_mtime), path, st.st_size)
-                     for path, st, state, version in _scan_remote(root, depth)
+                     for path, st, state, version in _scan_remote(root, depth, swept_only)
                      if state == 'V' and version >= THUMBNAILER_VERSION
                      and now - max(st.st_atime, st.st_mtime) >= PRUNE_GRACE_SECONDS)
         oldest = heapq.nsmallest(PRUNE_PASS_SIZE, deletable)
@@ -1120,9 +1225,10 @@ def prune_fetch_leftovers(now=None):
 
 
 def prune_caches(now=None):
-    """Trim THUMBNAIL_ROOT/photofile and SCRATCH_DIR/originals to their limits.
+    """Trim THUMBNAIL_ROOT/photofile, SCRATCH_DIR/originals and the swept rows'
+    SCRATCH_DIR/raw conversions to their limits.
 
-    Deletes only inside those two directories (and fetch leftovers in them and
+    Deletes only inside those directories (and fetch leftovers in them and
     in SCRATCH_DIR/tmp), and only files of verified remote PhotoFiles; see
     _prune_directory. Returns immediately when no PhotoFile is remote, so a
     local-only instance never scans its thumbnails. Returns {'derivatives':
@@ -1137,6 +1243,15 @@ def prune_caches(now=None):
     result['leftovers'] = (prune_fetch_leftovers(now), 0)
     result['derivatives'] = _prune_directory(
         Path(settings.THUMBNAIL_ROOT) / 'photofile', 1, settings.DERIVATIVE_CACHE_MAX_BYTES, now)
+    # Originals are pruned first; swept raw JPEGs get the budget they leave.
     result['originals'] = _prune_directory(
         originals_cache_dir(), 0, settings.SCRATCH_ORIGINALS_MAX_BYTES, now)
+    # Raw conversions made for deep zoom share the originals budget (what the
+    # originals left of it). A row that still has its spool keeps its
+    # conversion: analysis reads it until the sweep.
+    raw_dir = Path(settings.SCRATCH_DIR) / 'raw'
+    originals_left = sum(st.st_size for _, st, _, _ in _scan_remote(os.path.realpath(originals_cache_dir()), 0))
+    raw_freed = _prune_directory(
+        raw_dir, 0, max(0, settings.SCRATCH_ORIGINALS_MAX_BYTES - originals_left), now, swept_only=True)
+    result['originals'] = (result['originals'][0] + raw_freed[0], result['originals'][1] + raw_freed[1])
     return result

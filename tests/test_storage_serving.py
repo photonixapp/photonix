@@ -5,10 +5,12 @@ import os
 import shutil
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from django.test import Client
+from django.utils import timezone
 
 from photonix.photos.models import PhotoFile, Task
 from photonix.photos.utils.organise import import_photos_to_remote_library
@@ -22,6 +24,7 @@ from photonix.storage.library import (StorageError, analysis_source, ensure_deri
 from .test_storage_ingest import (aws, attach, clear_crypto_caches, keys, make_jpeg,  # noqa: F401
                                   reset_backoff, run_pipeline, source)
 from .test_raw_processing import build_synthetic_dng
+from .utils import get_graphql_content
 
 SIZE_256 = (256, 256, 'cover', 50, True, True)
 SIZE_3840 = (3840, 3840, 'contain', 75, False, False)
@@ -345,7 +348,9 @@ def test_prune_scratch_originals_only_inside_originals_and_only_verified(aws, so
     settings.DERIVATIVE_CACHE_MAX_BYTES = 10 ** 12
     prune_caches()
     assert not fetched.exists()
-    assert raw_file.exists() and spool.exists()
+    assert spool.exists()
+    # A swept row's raw conversion is a cache too (see the raw tests below)
+    assert not raw_file.exists()
 
     # In state U it is never pruned
     ensure_original_local(PhotoFile.objects.get(pk=pf.pk))
@@ -1216,3 +1221,251 @@ def test_breaker_window_expires(aws, source, settings, monkeypatch):
         storage_library._check_breaker(location)
     time.sleep(1.2)
     storage_library._check_breaker(location)  # window over: allowed again
+
+
+# --- Deep-zoom tiles and "Load original" (M5) -----------------------------------
+
+LOAD_ORIGINAL = """
+    mutation loadOriginal($photoId: ID!) {
+        loadOriginal(photoId: $photoId) { ok pending tileMaxDimension }
+    }
+"""
+
+
+def _graphql_client_for(library):
+    from .conftest import ApiClient
+    from .factories import LibraryUserFactory
+    return ApiClient(user=LibraryUserFactory(library=library).user)
+
+
+def _pretend_large(pf, width=8000, height=6000):
+    PhotoFile.objects.filter(pk=pf.pk).update(width=width, height=height)
+    pf.refresh_from_db()
+    return pf
+
+
+def _tile_size(photo_id, rotation=0):
+    from io import BytesIO
+    from PIL import Image
+
+    response = Client().get(f'/thumbnailer/tile/{photo_id}/0/0/0.jpg?rotation={rotation}')
+    assert response.status_code == 200
+    return Image.open(BytesIO(response.content)).size
+
+
+@pytest.mark.django_db
+def test_remote_tile_comes_from_the_working_copy_and_the_cap_is_reported(aws, source, settings):
+    from photonix.storage.library import tile_max_dimension, tile_source
+
+    library, pf, _ = import_swept(source)
+    empty_caches(settings)
+    _pretend_large(pf)
+
+    assert tile_max_dimension(pf) == 3840
+    path, dimension = tile_source(pf)
+    assert dimension == 3840
+    assert Path(path) == Path(settings.THUMBNAIL_ROOT) / 'photofile' / '3840x3840_contain_q75' / f'{pf.id}.jpg'
+    assert _tile_size(pf.photo_id) == (256, 256)
+    # Serving a tile never fetched the original
+    assert not Path(settings.SCRATCH_DIR, 'originals').exists()
+
+
+@pytest.mark.django_db
+def test_remote_tile_is_503_when_the_bucket_is_unreachable_and_404_without_a_working_copy(aws, source, settings, monkeypatch):
+    library, pf, _ = import_swept(source)
+    empty_caches(settings)
+
+    def down(*args, **kwargs):
+        raise storage_library.StorageUnavailable('down')
+    monkeypatch.setattr(storage_library, 'ensure_derivative_local', down)
+    assert Client().get(f'/thumbnailer/tile/{pf.photo_id}/0/0/0.jpg').status_code == 503
+    monkeypatch.setattr(storage_library, 'ensure_derivative_local', lambda *a, **k: None)
+    assert Client().get(f'/thumbnailer/tile/{pf.photo_id}/0/0/0.jpg').status_code == 404
+
+
+@pytest.mark.django_db
+def test_load_original_queues_one_task_then_tiles_use_the_original(aws, source, settings):
+    from photonix.storage.library import process_load_original_task, tile_max_dimension, tile_source
+
+    library, pf, original = import_swept(source)
+    empty_caches(settings)
+    _pretend_large(pf)
+    client = _graphql_client_for(library)
+
+    def call():
+        return client.post_graphql(LOAD_ORIGINAL, {'photoId': str(pf.photo_id)})
+
+    data = get_graphql_content(call())['data']['loadOriginal']
+    assert data == {'ok': True, 'pending': True, 'tileMaxDimension': 3840}
+    assert call().status_code == 200
+    tasks = Task.objects.filter(type='load_original', subject_id=pf.id)
+    assert tasks.count() == 1 and tasks.get().status == 'P'
+    # The request fetched nothing
+    assert not Path(settings.SCRATCH_DIR, 'originals').exists()
+    assert not Task.objects.filter(type='fetch_original').exists()
+
+    process_load_original_task(pf.id, tasks.get())
+    assert Task.objects.get(type='load_original').status == 'C'
+    data = get_graphql_content(call())['data']['loadOriginal']
+    assert data == {'ok': True, 'pending': False, 'tileMaxDimension': 8000}
+    assert tile_max_dimension(pf) == 8000
+    path, dimension = tile_source(pf)
+    assert dimension == 8000 and Path(path).read_bytes() == original
+    assert _tile_size(pf.photo_id) == (256, 256)
+    assert Task.objects.filter(type='load_original').count() == 1
+
+
+@pytest.mark.django_db
+def test_load_original_failure_is_reported_and_retried_after_the_wait(aws, source, settings, monkeypatch):
+    from photonix.storage.library import process_load_original_task
+
+    library, pf, _ = import_swept(source)
+    empty_caches(settings)
+    _pretend_large(pf)
+    client = _graphql_client_for(library)
+    call = lambda: get_graphql_content(client.post_graphql(LOAD_ORIGINAL, {'photoId': str(pf.photo_id)}))['data']['loadOriginal']  # noqa: E731
+    assert call()['pending']
+
+    def down(*args, **kwargs):
+        raise storage_library.StorageUnavailable('down')
+    monkeypatch.setattr(storage_library, '_fetch_decrypt', down)
+    process_load_original_task(pf.id, Task.objects.get(type='load_original'))
+    assert Task.objects.get(type='load_original').status == 'F'
+    assert call() == {'ok': False, 'pending': False, 'tileMaxDimension': 3840}
+
+    Task.objects.filter(type='load_original').update(finished_at=timezone.now() - timedelta(seconds=120))
+    assert call()['pending'] is True
+    assert Task.objects.get(type='load_original').status == 'P'
+
+
+@pytest.mark.django_db
+def test_load_original_of_a_raw_makes_the_scratch_jpeg_that_tiles_use(aws, source, settings):
+    from photonix.storage.library import process_load_original_task, tile_source
+
+    library, pf, _ = import_swept(source, name='synthetic.dng', raw=True)
+    empty_caches(settings)
+    assert not os.path.exists(pf.scratch_raw_path)
+    _pretend_large(pf)
+
+    _, state = storage_library.request_load_original(pf)
+    assert state == 'pending'
+    process_load_original_task(pf.id, Task.objects.get(type='load_original'))
+    assert Task.objects.get(type='load_original').status == 'C'
+    path, dimension = tile_source(pf)
+    assert path == pf.scratch_raw_path and os.path.getsize(path) > 0 and dimension == 8000
+    assert _tile_size(pf.photo_id) == (256, 256)
+
+
+@pytest.mark.django_db
+def test_working_copy_is_the_cap_only_when_smaller_than_the_photo(aws, source, settings):
+    from photonix.storage.library import tile_max_dimension
+
+    library, pf, _ = import_swept(source)
+    empty_caches(settings)
+    full = max(pf.width, pf.height)
+    assert full < 3840 and tile_max_dimension(pf) == full
+
+
+@pytest.mark.django_db
+def test_local_photo_tiles_and_load_original_are_unchanged(source, settings):
+    from photonix.photos.models import Photo
+    from photonix.photos.utils.db import record_photo
+    from photonix.storage.library import tile_max_dimension, tile_source
+    from .factories import LibraryFactory
+
+    library = LibraryFactory()
+    photo = record_photo(str(make_jpeg(source)), library)
+    pf = photo.base_file
+    # Larger than the 3840 working copy, so a cap would show if one applied
+    pf = _pretend_large(pf)
+    assert tile_source(pf) == (pf.base_image_path, 8000)
+    assert tile_max_dimension(pf) == 8000
+    client = _graphql_client_for(library)
+    data = get_graphql_content(client.post_graphql(LOAD_ORIGINAL, {'photoId': str(photo.id)}))['data']['loadOriginal']
+    assert data == {'ok': True, 'pending': False, 'tileMaxDimension': 8000}
+    query = 'query p($id: UUID!) { photo(id: $id) { tileMaxDimension } }'
+    shown = get_graphql_content(client.post_graphql(query, {'id': str(photo.id)}))['data']['photo']
+    assert shown['tileMaxDimension'] == 8000
+    assert not Task.objects.filter(type='load_original').exists()
+    assert _tile_size(photo.id) == (256, 256)
+
+
+@pytest.mark.django_db
+def test_storage_processor_worker_dispatches_load_original_tasks(monkeypatch):
+    import queue
+    from photonix.photos.management.commands import storage_processor
+
+    monkeypatch.setattr(storage_processor, 'q', queue.Queue())
+    handled = []
+    monkeypatch.setattr(storage_processor, 'process_load_original_task', lambda subject_id, task: handled.append(subject_id))
+
+    class StubTask:
+        type, subject_id = 'load_original', 'a'
+
+    thread = threading.Thread(target=storage_processor.worker, daemon=True)
+    thread.start()
+    storage_processor.q.put(StubTask())
+    deadline = time.time() + 10
+    while not handled and time.time() < deadline:
+        time.sleep(0.05)
+    storage_processor.q.put(None)
+    thread.join(timeout=5)
+    assert handled == ['a']
+
+
+@pytest.mark.django_db
+def test_photo_tile_max_dimension_is_capped_for_remote_only(aws, source, settings):
+    library, pf, _ = import_swept(source)
+    empty_caches(settings)
+    _pretend_large(pf)
+    client = _graphql_client_for(library)
+    query = 'query p($id: UUID!) { photo(id: $id) { tileMaxDimension } }'
+    shown = get_graphql_content(client.post_graphql(query, {'id': str(pf.photo_id)}))['data']['photo']
+    assert shown['tileMaxDimension'] == 3840
+
+
+def _raw_conversion(settings, pf, age=True):
+    raw_dir = Path(settings.SCRATCH_DIR) / 'raw'
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    path = raw_dir / f'{pf.id}.jpg'
+    path.write_bytes(b'r' * 100)
+    if age:
+        _age(path)
+    return path
+
+
+@pytest.mark.django_db
+def test_prune_trims_raw_conversions_of_swept_rows_under_the_originals_budget(aws, source, settings):
+    library, pf, _ = import_swept(source)
+    empty_caches(settings)
+    settings.DERIVATIVE_CACHE_MAX_BYTES = 10 ** 12
+    settings.SCRATCH_ORIGINALS_MAX_BYTES = 10 ** 6
+    old = _raw_conversion(settings, pf)
+    prune_caches()
+    assert old.exists()  # under the budget
+    settings.SCRATCH_ORIGINALS_MAX_BYTES = 0
+    prune_caches()
+    assert not old.exists()
+
+
+@pytest.mark.django_db
+def test_prune_keeps_raw_conversions_that_are_recent_or_still_needed(aws, source, settings):
+    library, pf, _ = import_swept(source)
+    empty_caches(settings)
+    settings.DERIVATIVE_CACHE_MAX_BYTES = 10 ** 12
+    settings.SCRATCH_ORIGINALS_MAX_BYTES = 0
+    recent = _raw_conversion(settings, pf, age=False)
+    prune_caches()
+    assert recent.exists()
+    _age(recent)
+    # Not swept yet: analysis still reads the conversion
+    PhotoFile.objects.filter(pk=pf.pk).update(spool_path=str(source / 'x.cr2'))
+    prune_caches()
+    assert recent.exists()
+    PhotoFile.objects.filter(pk=pf.pk).update(spool_path='')
+    PhotoFile.objects.filter(pk=pf.pk).update(storage_state='U')
+    prune_caches()
+    assert recent.exists()
+    PhotoFile.objects.filter(pk=pf.pk).update(storage_state='V')
+    prune_caches()
+    assert not recent.exists()

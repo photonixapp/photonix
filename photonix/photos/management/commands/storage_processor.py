@@ -7,7 +7,8 @@ from django.core.management.base import BaseCommand
 
 from photonix.photos.models import Task
 from photonix.photos.utils.tasks import requeue_stuck_tasks, worker_count
-from photonix.storage.library import (process_fetch_original_task, process_store_original_task,
+from photonix.storage.library import (process_fetch_original_task, process_load_original_task,
+                                      process_store_original_task,
                                       remove_stale_staging_dirs, sweep_spool)
 from photonix.web.utils import logger
 
@@ -21,7 +22,7 @@ STORE_ORIGINAL_REQUEUE_HOURS = 1
 # one is run again by the next visit (see request_original), not on a timer;
 # one that was started long ago was lost with its worker
 FETCH_ORIGINAL_STUCK_HOURS = 2
-TASK_TYPES = ('store_original', 'fetch_original')
+TASK_TYPES = ('store_original', 'fetch_original', 'load_original')
 
 q = queue.Queue()
 
@@ -38,6 +39,8 @@ def worker():
         try:
             if getattr(task, 'type', '') == 'fetch_original':
                 process_fetch_original_task(task.subject_id, task)
+            elif getattr(task, 'type', '') == 'load_original':
+                process_load_original_task(task.subject_id, task)
             else:
                 process_store_original_task(task.subject_id, task)
         except Exception:
@@ -76,6 +79,8 @@ class Command(BaseCommand):
                 requeue_stuck_tasks('store_original', failed_age_hours=STORE_ORIGINAL_REQUEUE_HOURS)
                 requeue_stuck_tasks('fetch_original', age_hours=FETCH_ORIGINAL_STUCK_HOURS,
                                     failed_age_hours=24 * 365 * 100)
+                requeue_stuck_tasks('load_original', age_hours=FETCH_ORIGINAL_STUCK_HOURS,
+                                    failed_age_hours=24 * 365 * 100)
 
                 num_remaining = Task.objects.filter(type__in=TASK_TYPES, status='P').count()
                 if num_remaining:
@@ -83,7 +88,7 @@ class Command(BaseCommand):
 
                 # Load 'Pending' tasks onto worker threads
                 # Downloads somebody is waiting for go first
-                for task in Task.objects.filter(type='fetch_original', status='P')[:64]:
+                for task in Task.objects.filter(type__in=('fetch_original', 'load_original'), status='P')[:64]:
                     q.put(task)
                 for task in Task.objects.filter(type='store_original', status='P')[:64]:
                     q.put(task)

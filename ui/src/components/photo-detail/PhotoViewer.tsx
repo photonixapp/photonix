@@ -22,11 +22,44 @@ interface PhotoViewerProps {
   showPeopleBoxes?: boolean
   showObjectBoxes?: boolean
   onRefetch?: () => void
+  // Largest side, in pixels, of what tiles are cut from, when that is less than
+  // the photo's own size (a remote photo whose original is not loaded yet).
+  // Zooming stops at 1:1 of it. Undefined: tiles are full resolution.
+  tileCap?: number
+  // Bumped when the original is loaded so tiles are fetched again
+  tileVersion?: number
 }
 
 const SPINNER_DELAY_MS = 100
 const MIN_SCALE = 1
 const MAX_SCALE = 16
+// Deepest tile level (2^5 tiles of 256 px per side) of a full-resolution photo
+const MAX_TILE_ZOOM = 5
+
+// Deepest tile level that still adds detail for a source of `cap` pixels
+function maxTileZoomFor(cap?: number): number {
+  if (!cap) return MAX_TILE_ZOOM
+  return Math.max(0, Math.min(MAX_TILE_ZOOM, Math.ceil(Math.log2(cap / 256))))
+}
+
+// Largest view scale: 1:1 of the tile source when it is capped
+function maxScaleFor(
+  cap: number | undefined,
+  imageWidth: number,
+  imageHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  rotation: number
+): number {
+  if (!cap) return MAX_SCALE
+  const rotated = rotation === 90 || rotation === 270
+  const layoutWidth = rotated ? imageHeight : imageWidth
+  const layoutHeight = rotated ? imageWidth : imageHeight
+  const fitScale = Math.min(viewportWidth / layoutWidth, viewportHeight / layoutHeight)
+  const fittedLongSide = Math.max(layoutWidth, layoutHeight) * fitScale
+  if (!fittedLongSide) return MAX_SCALE
+  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, cap / fittedLongSide))
+}
 // Opacity for TileViewer - set to 1 for production
 const TILE_VIEWER_OPACITY = 1
 
@@ -53,7 +86,8 @@ function getVisibleTiles(
   imageHeight: number,
   viewportWidth: number,
   viewportHeight: number,
-  rotation: number
+  rotation: number,
+  maxZoom: number = MAX_TILE_ZOOM
 ): TileCoord[] {
   const { scale } = viewState
 
@@ -79,7 +113,7 @@ function getVisibleTiles(
   // => 2^z ≈ maxDim * fitScale * scale / 256
   // => z ≈ log2(maxDim * fitScale * scale / 256)
   const displayedGridSize = maxDim * fitScale * scale
-  const z = Math.max(0, Math.min(5, Math.ceil(Math.log2(displayedGridSize / 256))))
+  const z = Math.max(0, Math.min(maxZoom, Math.ceil(Math.log2(displayedGridSize / 256))))
 
   const numTiles = Math.pow(2, z)
 
@@ -106,6 +140,8 @@ function CustomTileViewer({
   opacity = 1,
   onTilesReady,
   isGestureActive = false,
+  maxZoom = MAX_TILE_ZOOM,
+  tileVersion = 0,
 }: {
   photoId: string
   rotation: number
@@ -117,6 +153,8 @@ function CustomTileViewer({
   opacity?: number
   onTilesReady?: (ready: boolean) => void
   isGestureActive?: boolean
+  maxZoom?: number
+  tileVersion?: number
 }) {
   const [loadedTiles, setLoadedTiles] = useState<Set<string>>(new Set())
   // Debounced view state - only update after zoom/pan stops
@@ -141,7 +179,7 @@ function CustomTileViewer({
     }
     debounceTimerRef.current = setTimeout(() => {
       // Calculate target zoom level for this view state
-      const tiles = getVisibleTiles(viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation)
+      const tiles = getVisibleTiles(viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation, maxZoom)
       const targetZ = tiles.length > 0 ? tiles[0].z : null
       setStableZoomLevel(targetZ)
       setStableViewState(viewState)
@@ -151,7 +189,7 @@ function CustomTileViewer({
         clearTimeout(debounceTimerRef.current)
       }
     }
-  }, [viewState, isGestureActive, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation])
+  }, [viewState, isGestureActive, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation, maxZoom])
 
   // Tiles are pre-rotated on the backend, so they're already in the final orientation
   // But we need to match the ImageViewer's positioning exactly
@@ -217,9 +255,9 @@ function CustomTileViewer({
   // Calculate what zoom level the user is currently viewing (from live viewState)
   // This determines whether loaded tiles should stay visible during gestures
   const currentTargetZoomLevel = useMemo(() => {
-    const tiles = getVisibleTiles(viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation)
+    const tiles = getVisibleTiles(viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation, maxZoom)
     return tiles.length > 0 ? tiles[0].z : null
-  }, [viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation])
+  }, [viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation, maxZoom])
 
   // Track the zoom level of tiles we're actually displaying
   const displayedZoomLevelRef = useRef<number | null>(null)
@@ -228,7 +266,7 @@ function CustomTileViewer({
   // These are rendered at current positions so tiles follow pan/zoom
   // Sort by distance from viewport center so center tiles load first (browser loads in DOM order)
   const tilesToRender = useMemo(() => {
-    const tiles = getVisibleTiles(viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation)
+    const tiles = getVisibleTiles(viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation, maxZoom)
     if (tiles.length === 0) return tiles
 
     const numTiles = Math.pow(2, tiles[0].z)
@@ -254,7 +292,7 @@ function CustomTileViewer({
         return { ...tile, distFromCenter }
       })
       .sort((a, b) => a.distFromCenter - b.distFromCenter)
-  }, [viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation, squareGridSize, gridLeft, gridTop])
+  }, [viewState, imageWidth, imageHeight, viewportWidth, viewportHeight, rotation, maxZoom, squareGridSize, gridLeft, gridTop])
 
   // Calculate tiles to LOAD (debounced, after gesture ends)
   // Sort tiles by distance from VIEWPORT CENTER (screen center), not image center
@@ -358,13 +396,13 @@ function CustomTileViewer({
           return null
         }
 
-        const key = `${z}-${x}-${y}-r${rotation}`
+        const key = `${z}-${x}-${y}-r${rotation}-v${tileVersion}`
 
         // Only set src (triggering network request) when zoom level matches stable zoom level
         // This prevents loading tiles at intermediate zoom levels during zoom gestures
         const shouldLoad = stableZoomLevel === z
         const url = shouldLoad
-          ? `/thumbnailer/tile/${photoId}/${z}/${x}/${y}.jpg?rotation=${rotation}&q=75`
+          ? `/thumbnailer/tile/${photoId}/${z}/${x}/${y}.jpg?rotation=${rotation}&q=75${tileVersion ? `&v=${tileVersion}` : ''}`
           : undefined
 
         // Only show tile as loaded if:
@@ -548,6 +586,7 @@ function GestureHandler({
   viewportWidth,
   viewportHeight,
   rotation,
+  maxScale,
   children,
 }: {
   viewState: ViewState
@@ -560,6 +599,7 @@ function GestureHandler({
   viewportWidth: number
   viewportHeight: number
   rotation: number
+  maxScale: number
   children: React.ReactNode
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -625,7 +665,7 @@ function GestureHandler({
 
     // Calculate zoom
     const zoomFactor = e.deltaY < 0 ? 1.15 : 0.87
-    const newScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, viewState.scale * zoomFactor))
+    const newScale = Math.max(MIN_SCALE, Math.min(maxScale, viewState.scale * zoomFactor))
 
     // Zoom toward mouse position
     const scaleRatio = newScale / viewState.scale
@@ -642,7 +682,7 @@ function GestureHandler({
       offsetX: constrained.x,
       offsetY: constrained.y,
     })
-  }, [viewState, viewportWidth, viewportHeight, onViewStateChange, getConstrainedOffset])
+  }, [viewState, viewportWidth, viewportHeight, maxScale, onViewStateChange, getConstrainedOffset])
 
   // Touch handlers
   const handleTouchStart = useCallback((e: TouchEvent) => {
@@ -710,7 +750,7 @@ function GestureHandler({
 
       // Calculate new scale
       const scaleRatio = distance / pinchStateRef.current.initialDistance
-      const newScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, pinchStateRef.current.initialScale * scaleRatio))
+      const newScale = Math.max(MIN_SCALE, Math.min(maxScale, pinchStateRef.current.initialScale * scaleRatio))
 
       // Calculate offset to zoom toward pinch center
       const { initialCenter, initialOffset, initialScale } = pinchStateRef.current
@@ -750,7 +790,7 @@ function GestureHandler({
         offsetY: constrained.y,
       })
     }
-  }, [viewState, viewportWidth, viewportHeight, onViewStateChange, getConstrainedOffset])
+  }, [viewState, viewportWidth, viewportHeight, maxScale, onViewStateChange, getConstrainedOffset])
 
   const handleTouchEnd = useCallback((e: TouchEvent) => {
     if (e.touches.length === 0) {
@@ -832,7 +872,7 @@ function GestureHandler({
         onViewStateChange({ scale: MIN_SCALE, offsetX: 0, offsetY: 0 })
       } else {
         // Zoom in to 3x centered
-        onViewStateChange({ scale: 3, offsetX: 0, offsetY: 0 })
+        onViewStateChange({ scale: Math.min(3, maxScale), offsetX: 0, offsetY: 0 })
       }
 
       onDoubleClick?.()
@@ -843,7 +883,7 @@ function GestureHandler({
       clickTimeoutRef.current = null
       onClick?.()
     }, 250)
-  }, [viewState, viewportWidth, viewportHeight, onClick, onDoubleClick, onViewStateChange, getConstrainedOffset])
+  }, [viewState, viewportWidth, viewportHeight, maxScale, onClick, onDoubleClick, onViewStateChange, getConstrainedOffset])
 
   // Attach event listeners
   useEffect(() => {
@@ -890,7 +930,7 @@ function GestureHandler({
   )
 }
 
-export function PhotoViewer({ photoId, rotation, isCurrent, onClick, onZoomChange, personTags, objectTags, showPeopleBoxes, showObjectBoxes, onRefetch }: PhotoViewerProps) {
+export function PhotoViewer({ photoId, rotation, isCurrent, onClick, onZoomChange, personTags, objectTags, showPeopleBoxes, showObjectBoxes, onRefetch, tileCap, tileVersion }: PhotoViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [viewState, setViewState] = useState<ViewState>({ scale: 1, offsetX: 0, offsetY: 0 })
   const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(null)
@@ -956,6 +996,10 @@ export function PhotoViewer({ photoId, rotation, isCurrent, onClick, onZoomChang
   const url = getPhotoThumbnailUrl(photoId)
   const cachedDimensions = getCachedDimensions(url)
   const effectiveDimensions = imageDimensions || cachedDimensions || { width: 1920, height: 1080 }
+  const maxScale = maxScaleFor(
+    tileCap, effectiveDimensions.width, effectiveDimensions.height,
+    viewportSize.width, viewportSize.height, rotation
+  )
 
   return (
     <div ref={containerRef} className="w-full h-full bg-[#1d1d1d]">
@@ -970,6 +1014,7 @@ export function PhotoViewer({ photoId, rotation, isCurrent, onClick, onZoomChang
           viewportWidth={viewportSize.width}
           viewportHeight={viewportSize.height}
           rotation={rotation}
+          maxScale={maxScale}
         >
           {/* ImageViewer layer - shows 2K or 4K thumbnail based on viewport, fades when tiles ready */}
           <SyncedImageViewer
@@ -998,6 +1043,8 @@ export function PhotoViewer({ photoId, rotation, isCurrent, onClick, onZoomChang
               opacity={TILE_VIEWER_OPACITY}
               onTilesReady={setTilesReady}
               isGestureActive={isGestureActive}
+              maxZoom={maxTileZoomFor(tileCap)}
+              tileVersion={tileVersion}
             />
           )}
 

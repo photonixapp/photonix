@@ -292,8 +292,21 @@ def photo_tile(request, photo_id, z, x, y):
 
     # Open the source image
     ImageFile.LOAD_TRUNCATED_IMAGES = True
+    if photo_file.is_remote:
+        # No local base image: the original if it has been loaded, else the
+        # 3840 working copy. Both are in the camera's orientation, so the
+        # rotation below (EXIF + user, from the database) applies to either.
+        from photonix.storage.library import StorageUnavailable, tile_source
+        try:
+            source_path, _ = tile_source(photo_file)
+        except StorageUnavailable:
+            return HttpResponse('Storage unavailable', status=503, content_type='text/plain')
+        except StorageError:
+            return HttpResponseNotFound('Source image not found')
+    else:
+        source_path = photo_file.base_image_path
     try:
-        im = Image.open(photo_file.base_image_path)
+        im = Image.open(source_path)
     except FileNotFoundError:
         return HttpResponseNotFound('Source image not found')
 

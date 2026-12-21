@@ -90,6 +90,7 @@ class PhotoNode(DjangoObjectType):
     rotation = graphene.Int()
     user_rotation = graphene.Int()
     download_url = graphene.String()
+    tile_max_dimension = graphene.Int()
 
     color_tags = graphene.List(PhotoTagType)
     location_tags = graphene.List(PhotoTagType)
@@ -151,6 +152,15 @@ class PhotoNode(DjangoObjectType):
 
     def resolve_download_url(self, info):
         return self.download_url
+
+    def resolve_tile_max_dimension(self, info):
+        """Longest side in pixels of what deep-zoom tiles are cut from. Below
+        the photo's own size for a remote photo whose original has not been
+        loaded (see LoadOriginal). Never touches the bucket."""
+        from photonix.storage.library import tile_max_dimension
+
+        base_file = self.base_file
+        return tile_max_dimension(base_file) if base_file else None
 
     def resolve_color_tags(self, info):
         return self.photo_tags.filter(tag__type='C')
@@ -1845,6 +1855,47 @@ class RemovePhotosFromAlbum(graphene.Mutation):
             raise GraphQLError("Something Went wrong!")
 
 
+class LoadOriginal(graphene.Mutation):
+    """Make the full-resolution image of a remote photo available for deep zoom.
+
+    Never fetches inside the request (an original can be gigabytes and the
+    provider can be down): it queues a `load_original` task for the storage
+    processor and answers at once. `pending` is true while that runs; the
+    client asks again until `pending` is false. `ok` is false when the last
+    attempt failed. Local photos are always ok.
+    """
+
+    class Arguments:
+        photo_id = graphene.ID(required=True)
+
+    ok = graphene.Boolean(required=True)
+    pending = graphene.Boolean(required=True)
+    tile_max_dimension = graphene.Int()
+
+    @staticmethod
+    @login_required
+    def mutate(self, info, photo_id):
+        from photonix.storage.library import request_load_original, tile_max_dimension
+
+        try:
+            photo = Photo.objects.for_user(info.context.user).get(pk=photo_id)
+        except (Photo.DoesNotExist, ValueError, ValidationError):
+            raise GraphQLError('Photo not found')
+        photo_file = photo.base_file
+        if not photo_file:
+            raise GraphQLError('Photo not found')
+        if not photo_file.is_remote:
+            return LoadOriginal(ok=True, pending=False, tile_max_dimension=tile_max_dimension(photo_file))
+        if photo_file.storage_state != 'V' and not photo_file.spool_path:
+            return LoadOriginal(ok=False, pending=False, tile_max_dimension=tile_max_dimension(photo_file))
+        try:
+            _, state = request_load_original(photo_file)
+        except Exception:
+            return LoadOriginal(ok=False, pending=False, tile_max_dimension=tile_max_dimension(photo_file))
+        return LoadOriginal(ok=state != 'failed', pending=state == 'pending',
+                            tile_max_dimension=tile_max_dimension(photo_file))
+
+
 class SavePhotoFileRotation(graphene.Mutation):
     """To save photoFile rotation."""
 
@@ -1916,3 +1967,4 @@ class Mutation(graphene.ObjectType):
     set_photos_deleted = SetPhotosDeleted.Field()
     remove_photos_from_album = RemovePhotosFromAlbum.Field()
     save_photoFile_rotation = SavePhotoFileRotation.Field()
+    load_original = LoadOriginal.Field()

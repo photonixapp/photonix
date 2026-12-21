@@ -111,7 +111,7 @@ silently implement something else.
 - 2026-12-21 — M4: read paths — `analysis_source` for every classifier (incl. CLIP, faces,
   the `photonix-ml` sidecar), remote `get_thumbnail`, `derivative_fetch` and remote downloads
   behind nginx `X-Accel-Redirect`, remote `photoFileMetadata`, cache pruning in `housekeeping` —
-  commit COMMIT_M4. Four lenses plus two confirmation rounds. Deviations and additions: the
+  commit `6415e177`. Four lenses plus two confirmation rounds. Deviations and additions: the
   3840 working copy carries no EXIF (it's served unauthenticated), so for a derivative source
   rotation comes from `exif_rotation + user_rotation` and the location/event classifiers read
   `Photo.latitude/longitude/taken_at` from the DB (event keeps existing tags when there's no
@@ -132,6 +132,32 @@ silently implement something else.
   `exif_rotation` mapping); an undated file's import-time `taken_at` can't be told from a real
   date; a failed download fetch is retried on the next visit, not on a timer; deep-zoom tiles of
   swept files are M5 (`tile_source`).
+  Walkthrough on an isolated stack (`objstore-qa`, own Postgres/Redis, dev bucket prefix
+  `m4-qa/`): 12 JPEGs imported with `--delete-after-import` → 12 `V`, source folder empty; in
+  Chromium the grid (12/12 thumbnails), a detail view and the download (202 "preparing", then 200
+  with the original file name, SHA-256 equal to the source) all held, then again after deleting
+  `cache/thumbnails` and `scratch` and restarting (cache refilled from the bucket). `nginx -t`
+  passes on the new config.
+- 2026-12-21 — M5: zoom cap and "Load original" — `tile_source` in `photo_tile`,
+  `Photo.tileMaxDimension`, the `loadOriginal` mutation, the viewer cap and the toolbar button —
+  commit COMMIT_M5. Three lenses plus two confirmation rounds. Deviation from §4.6:
+  `loadOriginal` does not call `ensure_original_local` inside the request (M4's rule that web
+  requests never fetch an original); it queues one `load_original` task per file for
+  `storage_processor` and returns `{ok, pending, tileMaxDimension}` at once, and the viewer polls
+  every 1.5 s (up to ~5 min) — a separate task type from `fetch_original` because a raw original is
+  also converted to the scratch JPEG tiles are cut from; a failed load reports `ok: false` and is
+  retried by the next call after 60 s. The 3840 working copy is still fetched inside the tile
+  request (a few MB, behind the per-object lock and the breaker). The viewer caps max scale at
+  `cap / fitted long side` and tile level at `ceil(log2(cap/256))` only when `tileMaxDimension <
+  max(w, h)`; local photos keep the old constants (16, 5), double-click is clamped to the cap, and
+  tile URLs carry `&v=N` after a load. Load polling is tied to the photo id on screen and
+  `fetchPhoto` drops stale responses, so a swipe mid-load can't leave the toolbar (and Delete)
+  acting on the previous photo. (The swipe e2e asserts no request for the previous photo and that Delete
+  targets the shown one, but didn't fail when the guard was reverted: the race isn't reliably hit.) Swept raw JPEGs in `SCRATCH_DIR/raw` are pruned with the originals
+  budget (originals first). The button is icon-only below `sm` so the toolbar fits 375 px.
+  `ui/playwright.config.ts` takes `E2E_BASE_URL` (default unchanged) so e2e can target an isolated
+  stack. Known: just after a swipe, before the new photo's data arrives, a remote photo is briefly
+  uncapped (the viewer can't yet tell remote from local).
 
 ---
 
@@ -719,15 +745,15 @@ attached to the M0 development bucket ends with ten rows in state `V` and an emp
 
 ### M5 — Zoom cap and "Load original"
 
-- [ ] `tile_source` and its use in `photo_tile` (`views.py:134`); `Photo.tileMaxDimension` and
+- [x] `tile_source` and its use in `photo_tile` (`views.py:134`); `Photo.tileMaxDimension` and
       the `loadOriginal` mutation per §4.6, with a `for_user` authorisation test in
       `tests/test_authorization.py`.
-- [ ] `PhotoViewer.tsx` derives zoom level and maximum scale from `tileMaxDimension`
+- [x] `PhotoViewer.tsx` derives zoom level and maximum scale from `tileMaxDimension`
       (`:29`, `:82`); local photos must behave as before (`ui/e2e/tile-zoom.spec.ts` is the guard).
-- [ ] Toolbar button, pending state and failure toast with the strings in §4.6, in
+- [x] Toolbar button, pending state and failure toast with the strings in §4.6, in
       `ui/src/components/photo-detail/PhotoToolbar.tsx`, following the existing button pattern
       there.
-- [ ] e2e test in `ui/e2e/tile-zoom.spec.ts`: a remote photo larger than 3840 px shows the
+- [x] e2e test in `ui/e2e/tile-zoom.spec.ts`: a remote photo larger than 3840 px shows the
       button and stops zooming at the cap; after clicking, the button disappears and deeper
       tiles load; a local photo never shows the button.
 
