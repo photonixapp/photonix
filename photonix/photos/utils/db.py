@@ -45,7 +45,7 @@ def record_photo(path, library, inotify_event_type=None):
     # gone from disk so any filesystem access would raise FileNotFoundError
     if inotify_event_type in ['DELETE', 'MOVED_FROM']:
         try:
-            photo_file = PhotoFile.objects.get(path=path)
+            photo_file = PhotoFile.objects.get(path=path, storage_state='L')
         except PhotoFile.DoesNotExist:
             return True
         return delete_photo_record(photo_file)
@@ -192,7 +192,9 @@ def record_photo(path, library, inotify_event_type=None):
         # Note: must not reuse the photo_file variable here or the new file
         # below would overwrite an existing PhotoFile row instead of being
         # added as an additional file of this photo
-        for existing_photo_file in photo.files.all():
+        # Only local files: a remote file has no local path, so a missing
+        # path says nothing about whether it still exists.
+        for existing_photo_file in photo.files.filter(storage_state='L'):
             if not os.path.exists(existing_photo_file.path):
                 existing_photo_file.delete()
 
@@ -256,7 +258,7 @@ def move_or_rename_photo(photo_old_path, photo_new_path, library_id):
 
 def delete_child_dir_all_photos(directory_path, library_id):
     """When a child directory deleted it delete all the photo records of that directory."""
-    for photo_file_obj in PhotoFile.objects.filter(path__startswith=directory_path):
+    for photo_file_obj in PhotoFile.objects.filter(path__startswith=directory_path, storage_state='L'):
         delete_photofile_and_photo_record(photo_file_obj)
     Tag.objects.filter(photo_tags=None).delete()
     Camera.objects.filter(photos=None).delete()
@@ -297,10 +299,12 @@ def _cleanup_photofile_thumbnails(photo_file_obj):
 def cleanup_orphaned_photofiles(library=None):
     """Remove PhotoFile records whose source files no longer exist on disk,
     along with their cached thumbnails. Also removes Photo records that
-    have no remaining PhotoFiles."""
+    have no remaining PhotoFiles. Only considers local files
+    (storage_state='L'): a remote file has no local path, and a missing path
+    must never delete its row."""
     from photonix.photos.models import PhotoFile, Photo, Tag, Camera, Lens
 
-    photofiles = PhotoFile.objects.all()
+    photofiles = PhotoFile.objects.filter(storage_state='L')
     if library:
         photofiles = photofiles.filter(photo__library=library)
 

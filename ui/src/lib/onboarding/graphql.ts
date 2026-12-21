@@ -41,35 +41,6 @@ export const CREATE_LIBRARY_LOCAL = gql`
   }
 `
 
-export const CREATE_LIBRARY_S3 = gql`
-  mutation CreateLibraryS3(
-    $name: String!
-    $backendType: String!
-    $path: String!
-    $url: String!
-    $s3SecretKey: String!
-    $s3AccessKeyId: String!
-    $userId: ID!
-  ) {
-    createLibrary(
-      input: {
-        name: $name
-        backendType: $backendType
-        path: $path
-        url: $url
-        s3SecretKey: $s3SecretKey
-        s3AccessKeyId: $s3AccessKeyId
-        userId: $userId
-      }
-    ) {
-      hasCreatedLibrary
-      userId
-      libraryId
-      libraryPathId
-    }
-  }
-`
-
 export const CONFIGURE_PHOTO_IMPORTING = gql`
   mutation ConfigurePhotoImporting(
     $watchForChanges: Boolean!

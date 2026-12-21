@@ -28,7 +28,8 @@ User = get_user_model()
 class LibraryType(DjangoObjectType):
     class Meta:
         model = Library
-        fields = "__all__"
+        # age_identity_enc is the library's sealed private key; never expose it.
+        exclude = ('age_identity_enc',)
 
 
 class CameraType(DjangoObjectType):
@@ -58,7 +59,8 @@ class PhotoTagType(DjangoObjectType):
 class PhotoFileType(DjangoObjectType):
     class Meta:
         model = PhotoFile
-        fields = "__all__"
+        # spool_path is a server-side filesystem path.
+        exclude = ('spool_path',)
 
 
 class CustomNode(graphene.Node):
@@ -257,6 +259,22 @@ def library_setting_dict(library):
         'import_path': import_path.path if import_path else None,
         'delete_after_import': import_path.delete_after_import if import_path else False,
     }
+
+
+def reject_object_storage_path_change(library, source_folder=None, watch_photos=None):
+    """The source folder of an S3 library is its bucket name, and watching
+    applies only to local folders; neither may be changed from the UI.
+    Values equal to the current ones pass (the settings form always resends
+    the current source folder); None means "not submitted"."""
+    store_path = library.paths.filter(type='St', backend_type='S3').first()
+    if not store_path:
+        return
+    folder_changed = source_folder is not None and source_folder.strip() != store_path.path
+    watch_changed = watch_photos is not None and bool(watch_photos) != bool(store_path.watch_for_changes)
+    if folder_changed or watch_changed:
+        raise GraphQLError(
+            'This library is stored in object storage; its source folder and '
+            'folder watching cannot be changed here.')
 
 
 def require_library_owner(user, library_id):
@@ -1083,6 +1101,7 @@ class UpdateLibrarySourceFolder(graphene.Mutation):
         if libraries and demo_user_locked(user):
             raise GraphQLError('Library cannot be changed in demo mode!')
         if libraries and input.get('source_folder'):
+            reject_object_storage_path_change(libraries[0], source_folder=input.source_folder)
             library_path = libraries[0].paths.all()[0]
             library_path.path = input.source_folder
             library_path.save()
@@ -1114,6 +1133,7 @@ class UpdateLibraryWatchPhotos(graphene.Mutation):
             raise Exception('User is not the owner of library!')
         if str(input.get('watch_photos')) == 'None':
             return UpdateLibraryWatchPhotos(ok=False, watch_photos=None)
+        reject_object_storage_path_change(libraries[0], watch_photos=input.get('watch_photos'))
         watch = input.watch_photos
         libraries[0].paths.all().update(watch_for_changes=watch)
         return UpdateLibraryWatchPhotos(ok=True, watch_photos=watch)
@@ -1166,6 +1186,9 @@ class UpdateLibrary(graphene.Mutation):
         library = require_library_owner(user, input.library_id)
         if demo_user_locked(user):
             raise GraphQLError('Library cannot be changed in demo mode!')
+        if input.get('source_folder') is not None or input.get('watch_photos') is not None:
+            reject_object_storage_path_change(
+                library, source_folder=input.get('source_folder'), watch_photos=input.get('watch_photos'))
 
         if input.get('name') is not None:
             name = input.name.strip()
@@ -1368,9 +1391,6 @@ class CreateLibraryInput(graphene.InputObjectType):
     name = graphene.String(required=True)
     backend_type = graphene.String(required=True)
     path = graphene.String(required=True)
-    url = graphene.String(required=False)
-    s3_access_key_id = graphene.String(required=False)
-    s3_secret_key = graphene.String(required=False)
     # Only sent by the first-run onboarding wizard; the settings area omits it
     # and acts as the authenticated user without touching onboarding flags.
     user_id = graphene.ID(required=False)
@@ -1415,22 +1435,19 @@ class CreateLibrary(graphene.Mutation):
                 raise GraphQLError('Not logged in')
         if demo_user_locked(user):
             raise GraphQLError('Library cannot be created in demo mode!')
+        if input.backend_type != 'Lo':
+            raise GraphQLError(
+                'Only local filesystem libraries can be created here. '
+                'Object storage is set up with the attach_library_storage command.')
         name = input.name.strip()
         if not name:
             raise GraphQLError('Library name cannot be blank!')
         if not input.path.strip():
             raise GraphQLError('Library path cannot be blank!')
         library_obj = Library.objects.create(name=name)
-        if input.backend_type == 'Lo':
-            library_path_obj = LibraryPath.objects.create(
-                library=library_obj, type="St",
-                backend_type=input.backend_type, path=input.path)
-        else:
-            library_path_obj = LibraryPath.objects.create(
-                library=library_obj, backend_type="S3",
-                type="St", path=input.path, url=input.get('url'),
-                s3_access_key_id=input.s3_access_key_id,
-                s3_secret_key=input.s3_secret_key)
+        library_path_obj = LibraryPath.objects.create(
+            library=library_obj, type="St",
+            backend_type='Lo', path=input.path)
         if is_onboarding:
             user.has_created_library = True
             user.save()

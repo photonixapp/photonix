@@ -1,4 +1,4 @@
-export type StorageBackend = 'Lo' | 'S3'
+export type StorageBackend = 'Lo'
 
 export interface OnboardingFormData {
   // Step 1 - User
@@ -10,14 +10,6 @@ export interface OnboardingFormData {
   libraryName: string
   storageBackend: StorageBackend
   basePath: string
-
-  // Step 3 - S3 config (conditional)
-  s3Server: string
-  s3Bucket: string
-  s3Path: string
-  s3PublicBaseUrl: string
-  s3AccessKey: string
-  s3SecretKey: string
 
   // Step 4 - Importing
   watchForChanges: boolean

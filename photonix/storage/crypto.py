@@ -155,17 +155,30 @@ def open_secret(armored):
 
 
 def ensure_library_keys(library):
-    """Give the library its own key pair, once.
+    """Give the library its own key pair, at most once.
 
     The recipient is stored in the clear; the identity is sealed to the
-    instance recipient.
+    instance recipient. Both are written by one conditional UPDATE that only
+    matches while no recipient is stored, so of several concurrent first
+    calls exactly one wins. Every caller then re-reads the row and takes the
+    stored recipient, so nothing is ever encrypted to a key whose identity
+    was not saved. (A plain save() is no use here: VersionedModel.save drops
+    update_fields and would write every stale field back.)
     """
-    if library.age_recipient and library.age_identity_enc:
-        return
-    identity, recipient = generate_identity()
-    library.age_recipient = recipient
-    library.age_identity_enc = seal_secret(identity)
-    library.save(update_fields=['age_recipient', 'age_identity_enc'])
+    from django.utils import timezone
+
+    from photonix.photos.models import Library
+
+    if not (library.age_recipient and library.age_identity_enc):
+        identity, recipient = generate_identity()
+        sealed = seal_secret(identity)
+        Library.objects.filter(pk=library.pk, age_recipient='').update(
+            age_recipient=recipient, age_identity_enc=sealed, updated_at=timezone.now())
+        stored = Library.objects.values('age_recipient', 'age_identity_enc').get(pk=library.pk)
+        library.age_recipient = stored['age_recipient']
+        library.age_identity_enc = stored['age_identity_enc']
+    if not (library.age_recipient and library.age_identity_enc):
+        raise AgeError(f'Library {library.id} has a recipient but no stored identity')
 
 
 def library_identity(library):

@@ -10,6 +10,7 @@ from django.conf import settings
 from django.core.management import call_command
 import pytest
 
+from photonix.photos.models import Library
 from photonix.storage import crypto
 from photonix.storage.crypto import (
     AgeError, StorageNotConfigured, decrypt_file, encrypt_file, ensure_library_keys,
@@ -18,17 +19,12 @@ from photonix.storage.crypto import (
 )
 
 
-class FakeLibrary:
-    """Stands in for Library until M2 adds age_recipient / age_identity_enc."""
+pytestmark = pytest.mark.django_db
 
-    def __init__(self):
-        self.id = uuid.uuid4()
-        self.age_recipient = ''
-        self.age_identity_enc = ''
-        self.saves = []
 
-    def save(self, update_fields=None):
-        self.saves.append(update_fields)
+def FakeLibrary():
+    """An unsaved Library with no keys (ensure_library_keys needs a saved one)."""
+    return Library(name='crypto test')
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +42,7 @@ def workdir():
 
 
 def make_library():
-    library = FakeLibrary()
+    library = Library.objects.create(name='crypto test')
     ensure_library_keys(library)
     return library
 
@@ -119,20 +115,21 @@ def test_open_secret_with_wrong_instance_identity(settings):
 
 
 def test_ensure_library_keys_once():
-    library = FakeLibrary()
+    library = Library.objects.create(name='crypto test')
     ensure_library_keys(library)
     assert library.age_recipient.startswith('age1pq1')
     assert library.age_identity_enc.startswith('-----BEGIN AGE ENCRYPTED FILE-----')
-    assert library.saves == [['age_recipient', 'age_identity_enc']]
+    stored = Library.objects.get(pk=library.pk)
+    assert (stored.age_recipient, stored.age_identity_enc) == (library.age_recipient, library.age_identity_enc)
     identity = library_identity(library)
     assert identity.startswith('AGE-SECRET-KEY-PQ-1')
     assert identity not in library.age_identity_enc
     assert crypto.recipient_for(identity) == library.age_recipient
 
     recipient = library.age_recipient
-    ensure_library_keys(library)
+    with mock.patch.object(crypto, 'generate_identity', side_effect=AssertionError('regenerated')):
+        ensure_library_keys(library)
     assert library.age_recipient == recipient
-    assert len(library.saves) == 1
 
 
 def test_encrypt_decrypt_round_trip(workdir):

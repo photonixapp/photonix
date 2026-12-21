@@ -47,6 +47,28 @@ class Library(UUIDModel, VersionedModel):
     classification_event_enabled = models.BooleanField(default=False, help_text='Run event detection on photos?')
     classification_clip_enabled = models.BooleanField(default=False, help_text='Run CLIP semantic embedding on photos?')
     setup_stage_completed = models.CharField(max_length=2, choices=LIBRARY_SETUP_STAGE_COMPLETED_CHOICES, blank=True, null=True, help_text='Where the user got to during onboarding setup')
+    age_recipient = models.TextField(blank=True, default='', help_text='Public age recipient (age1pq1...) that this library\'s remote objects are encrypted to')
+    age_identity_enc = models.TextField(blank=True, default='', help_text='Library age identity, encrypted to the instance identity')
+
+    # Only ensure_library_keys' conditional UPDATE may write these.
+    KEY_FIELDS = ('age_recipient', 'age_identity_enc')
+
+    def save(self, *args, **kwargs):
+        """Never write the key fields on an update of an existing row.
+
+        VersionedModel.save writes every column, so an instance loaded before
+        ensure_library_keys committed would otherwise write empty keys back.
+        """
+        if self._state.adding:
+            return super().save(*args, **kwargs)
+        now = timezone.now()
+        if not self.created_at:
+            self.created_at = now
+        self.updated_at = now
+        update_fields = [
+            f.name for f in self._meta.concrete_fields
+            if not f.primary_key and f.name not in self.KEY_FIELDS]
+        models.Model.save(self, update_fields=update_fields)
 
     class Meta:
         verbose_name_plural = 'Libraries'
@@ -74,16 +96,40 @@ LIBRARY_PATH_BACKEND_TYPE_CHOICES = (
 )
 
 
+STORAGE_BACKEND_CHOICES = (
+    ('Lo', 'Local filesystem'),
+    ('S3', 'S3-compatible object storage'),
+)
+
+
+class StorageLocation(UUIDModel, VersionedModel):
+    name = models.CharField(max_length=128)
+    backend = models.CharField(max_length=2, choices=STORAGE_BACKEND_CHOICES)
+    library = models.ForeignKey(
+        Library, null=True, blank=True, related_name='storage_locations', on_delete=models.CASCADE,
+        help_text='Leave empty for an instance-wide location that any library can use')
+    endpoint_url = models.CharField(max_length=256, blank=True, help_text='Blank means AWS')
+    region = models.CharField(max_length=64, blank=True)
+    bucket = models.CharField(max_length=128, blank=True)
+    prefix = models.CharField(max_length=256, blank=True, help_text='Empty, or ends with /')
+    addressing_style = models.CharField(max_length=8, default='auto', help_text='auto, path or virtual')
+    access_key_id = models.CharField(max_length=128, blank=True)
+    secret_access_key_enc = models.TextField(blank=True, help_text='age-armored, encrypted to the instance identity')
+    encrypted = models.BooleanField(default=True, help_text='Store objects as age ciphertext')
+    checksum_mode = models.CharField(max_length=16, default='when_required', help_text='when_required or when_supported')
+
+    def __str__(self):
+        return self.name
+
+
 class LibraryPath(UUIDModel, VersionedModel):
     library = models.ForeignKey(Library, related_name='paths', on_delete=models.CASCADE)
     type = models.CharField(max_length=2, choices=LIBRARY_PATH_TYPE_CHOICES, help_text='What type of path this is')
     backend_type = models.CharField(max_length=2, choices=LIBRARY_PATH_BACKEND_TYPE_CHOICES, help_text='What type of storage to use for imported photos')
     path = models.CharField(max_length=128, help_text='Path for storing photos - local path or bucket name')
-    url = models.CharField(max_length=128, blank=True, null=True, help_text='If a public-facing URL is available to access block storage, client will use this to download photos')
     delete_after_import = models.BooleanField(default=False, help_text='Remove the photo from import_path after import succeeded?')
     watch_for_changes = models.BooleanField(default=False, help_text='Watch import_path for local filesystem changes?')
-    s3_access_key_id = models.CharField(max_length=20, blank=True, null=True, help_text='AWS S3 (or compatible) access key ID')
-    s3_secret_key = models.CharField(max_length=40, blank=True, null=True, help_text='AWS S3 (or compatible) secret key')
+    storage_location = models.ForeignKey(StorageLocation, null=True, blank=True, on_delete=models.PROTECT, related_name='library_paths')
 
     def rescan(self):
         from photonix.photos.utils.organise import import_photos_in_place
@@ -237,10 +283,11 @@ class Photo(UUIDModel, VersionedModel):
         # Local files live under /data and must not be exposed at their real
         # (guessable/enumerable) filename — serve them via an unguessable,
         # uuid4-based per-photo URL instead.
-        if path.startswith('/data'):
+        if path.startswith('/data') or self.base_file.is_remote:
             return '/download/{}/'.format(self.id)
-        # External/remote library backends keep their own direct URL.
-        library_url = self.library.get_library_path_store().url or '/photos/'
+        # Local files outside /data are served from the /photos/ prefix
+        # (LibraryPath.url, which used to override it, has been removed).
+        library_url = '/photos/'
         library_path = self.library.get_library_path_store().path or '/data/photos/'
         return path.replace(library_path, library_url)
 
@@ -269,6 +316,14 @@ class Photo(UUIDModel, VersionedModel):
         self.photo_tags.filter(tag__source=source, tag__type=type).delete()
 
 
+STORAGE_STATE_CHOICES = (
+    ('L', 'Local file'),
+    ('S', 'Spooled'),
+    ('U', 'Uploaded'),
+    ('V', 'Verified'),
+)
+
+
 class PhotoFile(UUIDModel, VersionedModel):
     photo = models.ForeignKey(Photo, related_name='files', on_delete=models.CASCADE)
     path = models.CharField(max_length=512)
@@ -279,7 +334,12 @@ class PhotoFile(UUIDModel, VersionedModel):
     height = models.PositiveIntegerField(null=True)
     mimetype = models.CharField(max_length=32, blank=True, null=True)
     file_modified_at = models.DateTimeField()
-    bytes = models.PositiveIntegerField()
+    bytes = models.BigIntegerField()
+    sha256 = models.CharField(max_length=64, blank=True, db_index=True, help_text='SHA-256 of the plaintext file')
+    storage_state = models.CharField(max_length=1, default='L', db_index=True, choices=STORAGE_STATE_CHOICES)
+    stored_bytes = models.BigIntegerField(null=True, blank=True, help_text='Size of the stored object')
+    spool_path = models.CharField(max_length=1024, blank=True, help_text='Local source while it exists')
+    derivatives_stored_version = models.PositiveIntegerField(default=0)  # THUMBNAILER_VERSION once all derivatives are uploaded
     thumbnailed_version = models.PositiveIntegerField(default=0)  # Version from photos.utils.thumbnails.THUMBNAILER_VERSION at time of generating the required thumbnails declared in settings.THUMBNAIL_SIZES
     raw_processed = models.BooleanField(default=False)
     raw_version = models.PositiveIntegerField(null=True)
@@ -297,6 +357,10 @@ class PhotoFile(UUIDModel, VersionedModel):
 
     def __str__(self):
         return str(self.path)
+
+    @property
+    def is_remote(self):
+        return self.storage_state != 'L'
 
     @property
     def url(self):

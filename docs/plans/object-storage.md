@@ -41,7 +41,7 @@ silently implement something else.
   it doesn't block this plan.
 - 2026-12-21 — M1: storage package (`backends.py`, `crypto.py`, `generate_storage_identity`),
   age v1.4.0 pinned by SHA-256 in the dev, prd and ml images, boto3 1.45.5 and moto 5.2.7 —
-  commit COMMIT_M1. age gate, run in the dev image: `age-keygen` defaults to post-quantum
+  commit `9cf9f0b1`. age gate, run in the dev image: `age-keygen` defaults to post-quantum
   (`AGE-SECRET-KEY-PQ-1…` 77 chars, `age1pq1…` recipient 1,959 chars; `-pq=false` gives classic),
   so the §6 fallback is unused. Identity supplied through an `os.pipe()` passed as
   `-i /dev/fd/N` (written and closed before the child starts; never argv, env or disk); `-i -`
@@ -56,6 +56,27 @@ silently implement something else.
   the fields. `ensure_library_keys` race moved to M2 (box added). Multipart reads a 64 MiB part
   into memory per worker — size `STORAGE_WORKERS` with that in mind in M3. The ml image's age
   step wasn't built (host disk full); its block is byte-identical to prd's, which built.
+- 2026-12-21 — M2: migration `0023_object_storage`, `StorageLocation` admin, §4.4 guards, the
+  four §4.7 commands, race-safe `ensure_library_keys` — commit COMMIT_M2. Implemented on Sonnet
+  (founder instruction for all code-writing agents) despite the `Model: session` line; four
+  session-model lenses plus a confirmation backed it. Live check on `epix-photonix-dev`:
+  `test_storage_location` passed and `list_object_versions` on its prefix showed 0 versions and
+  0 delete markers. Beyond the plan: the migration's reverse refuses while any row is not `'L'`
+  (a rollback would make remote rows look local and old housekeeping would delete them — never
+  roll the image back past 0023 once remote rows exist; M6's `docs/storage.md` must say so);
+  `Library.save` on update never writes the two age fields, so a stale instance can't blank
+  keys; guards also cover inotify DELETE and `delete_child_dir_all_photos`; `delete_all_photos`
+  needs `--include-remote` when remote rows exist; `LibraryType` hides `age_identity_enc` and
+  `PhotoFileType` hides `spool_path`; new commands reject abbreviated flags (argparse read
+  `--secret-access-key X` as `--secret-access-key-file X`) and raise `CommandError`; the
+  settings mutations refuse changing an S3 library's source folder or watch flag; admin locks
+  a location's key-deriving fields once a path uses it; onboarding `step3.tsx` lost its hidden
+  S3 form; `Photo.download_url` returns `/download/{id}/` for remote files;
+  `attach_library_storage` converts an empty local `St` path to S3. Demo fixtures and
+  `import_demo_photos` dropped `LibraryPath.url`. For M9: `bytes` → bigint rewrites
+  `photos_photofile` under an exclusive lock (slow on a big DB) and the dropped columns break
+  old pods, so use the `Recreate` strategy. Deleting a library whose own location is in use
+  is likely blocked by `PROTECT` (fails safe; not changed).
 
 ---
 
@@ -560,25 +581,25 @@ s3://<dev bucket>` succeeds with the development key.
 
 **Model:** session — the migration and the delete-on-missing-file guards protect existing data.
 
-- [ ] Migration per §4.1: `StorageLocation`, the `LibraryPath`, `Library` and `PhotoFile`
+- [x] Migration per §4.1: `StorageLocation`, the `LibraryPath`, `Library` and `PhotoFile`
       changes, data step setting `storage_state='L'`; reverse restores the dropped columns
       empty. Register `StorageLocation` in `photos/admin.py` with `secret_access_key_enc`
       excluded from the form and list.
-- [ ] Guards per §4.4: `cleanup_orphaned_photofiles` (`db.py:297`), the sibling cleanup in
+- [x] Guards per §4.4: `cleanup_orphaned_photofiles` (`db.py:297`), the sibling cleanup in
       `record_photo` (`db.py:194`), `delete_all_photos`, and the `createLibrary` rejection with
       the exact error string (`schema.py:1286-1295`); remove the S3 arguments from the
       mutation input and from `ui/src/lib/onboarding/graphql.ts` and `types.ts` so the client
       still type-checks.
-- [ ] `ensure_library_keys` (`crypto.py`) generates keys at most once per library: a
+- [x] `ensure_library_keys` (`crypto.py`) generates keys at most once per library: a
       conditional `UPDATE … WHERE age_recipient = ''` (or `select_for_update`), then re-read,
       and callers encrypt only to the recipient read back from the database. Two concurrent
       first calls otherwise each generate a pair and the loser's objects are encrypted to a
       recipient whose identity is never stored. Note `VersionedModel.save`
       (`common/models.py`) drops `update_fields`, so don't rely on it. Test it with two calls
       racing on a real `Library`.
-- [ ] Commands per §4.7: `create_storage_location`, `test_storage_location`,
+- [x] Commands per §4.7: `create_storage_location`, `test_storage_location`,
       `attach_library_storage`, `export_library_key`.
-- [ ] Tests in `tests/test_storage_setup.py`: migration leaves existing rows `'L'`; a
+- [x] Tests in `tests/test_storage_setup.py`: migration leaves existing rows `'L'`; a
       `PhotoFile` in state `V` with a non-existent `path` survives `housekeeping`; a local one
       with a missing file is still removed (today's behaviour); `createLibrary` with `'S3'`
       returns the error; the secret never appears in command output, admin HTML or any GraphQL

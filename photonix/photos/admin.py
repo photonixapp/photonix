@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Camera, Lens, Library, LibraryUser, LibraryPath, Photo, PhotoFile, PhotoTag, Tag
+from .models import Camera, Lens, Library, LibraryUser, LibraryPath, Photo, PhotoFile, PhotoTag, StorageLocation, Tag
 
 
 class VersionedAdmin(admin.ModelAdmin):
@@ -99,7 +99,33 @@ class TagAdmin(VersionedAdmin):
     ) + VersionedAdmin.fieldsets
 
 
+class StorageLocationAdmin(VersionedAdmin):
+    # secret_access_key_enc is deliberately absent from the form and the
+    # list; set it with the create_storage_location command.
+    list_display = ('name', 'backend', 'library', 'endpoint_url', 'bucket', 'prefix', 'encrypted')
+    ordering = ('name',)
+    list_filter = ('backend', 'encrypted')
+    search_fields = ('id', 'name', 'bucket')
+
+    # Fields that decide where objects live and how they are keyed; changing
+    # them under a location in use would orphan or mis-address stored objects.
+    LOCKED_FIELDS = ('backend', 'endpoint_url', 'region', 'bucket', 'prefix', 'addressing_style', 'encrypted')
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = super().get_readonly_fields(request, obj)
+        if obj is not None and obj.library_paths.exists():
+            return tuple(readonly) + self.LOCKED_FIELDS
+        return readonly
+
+    fieldsets = (
+        (None, {
+            'fields': ('name', 'backend', 'library', 'endpoint_url', 'region', 'bucket', 'prefix', 'addressing_style', 'access_key_id', 'encrypted', 'checksum_mode'),
+        }),
+    ) + VersionedAdmin.fieldsets
+
+
 admin.site.register(Library, LibraryAdmin)
+admin.site.register(StorageLocation, StorageLocationAdmin)
 admin.site.register(Camera, CameraAdmin)
 admin.site.register(Lens, LensAdmin)
 admin.site.register(Photo, PhotoAdmin)
