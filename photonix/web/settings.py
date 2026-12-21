@@ -218,6 +218,19 @@ PHOTO_RAW_PROCESSED_DIR = '/data/raw-photos-processed'
 
 MODEL_INFO_URL = 'https://photonix.org/models.json'
 
+# Object storage (photonix/storage). The instance identity is a post-quantum
+# age secret key (AGE-SECRET-KEY-PQ-1...) that seals per-library keys and
+# storage credentials in the database. Generate one with:
+#   python manage.py generate_storage_identity
+STORAGE_IDENTITY = os.environ.get('PHOTONIX_STORAGE_IDENTITY', '').strip()
+# Transient originals and raw conversions for files kept in object storage
+SCRATCH_DIR = os.environ.get('SCRATCH_DIR', str(Path(DATA_DIR) / 'scratch'))
+DERIVATIVE_CACHE_MAX_BYTES = int(os.environ.get('DERIVATIVE_CACHE_MAX_BYTES', 20 * 1024 ** 3))
+SCRATCH_ORIGINALS_MAX_BYTES = int(os.environ.get('SCRATCH_ORIGINALS_MAX_BYTES', 5 * 1024 ** 3))
+STORAGE_WORKERS = int(os.environ.get('STORAGE_WORKERS', 4))
+# Objects up to this size are sent with one PutObject, larger ones as multipart
+STORAGE_MULTIPART_THRESHOLD = int(os.environ.get('STORAGE_MULTIPART_THRESHOLD', 128 * 1024 ** 2))
+
 # Classifier model lifecycle management
 CLASSIFIER_IDLE_TIMEOUT_SECONDS = int(os.environ.get('CLASSIFIER_IDLE_TIMEOUT', 300))  # 5 min
 CLASSIFIER_WATCHDOG_INTERVAL_SECONDS = int(os.environ.get('CLASSIFIER_WATCHDOG_INTERVAL', 15))

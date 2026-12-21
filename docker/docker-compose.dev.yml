@@ -36,6 +36,11 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.dev
+    # Object storage dev bucket credentials. Git-ignored and optional, so a
+    # fresh clone without it still starts.
+    env_file:
+      - path: storage.dev.env
+        required: false
     ports:
       - '8888:80'
       - '8889:8000'

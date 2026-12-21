@@ -21,6 +21,11 @@ CACHE_DIR = str(Path(DATA_DIR) / 'cache')
 MODEL_DIR = str(Path(DATA_DIR) / 'models')
 PHOTO_RAW_PROCESSED_DIR = str(Path(DATA_DIR) / 'raw-photos-processed')
 THUMBNAIL_ROOT = str(Path(CACHE_DIR) / 'thumbnails')
+SCRATCH_DIR = str(Path(DATA_DIR) / 'scratch')
+
+# Fixed post-quantum age identity for tests only. It protects nothing real;
+# never use it outside the test suite.
+STORAGE_IDENTITY = 'AGE-SECRET-KEY-PQ-1946QXNCUP9U34WC0DNUHY3NNCXNWRJ09NNWDMPCTAENCMNXYFXQSJYRUXD'
 
 # Some classifier assets are placed directly in the real models dir
 # (data/models/<name>) rather than published in the downloadable manifest, so

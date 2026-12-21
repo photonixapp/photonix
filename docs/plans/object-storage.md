@@ -39,6 +39,23 @@ silently implement something else.
   copy dropped, so M9 loses its Deep Archive bucket, IAM user, budget change and CronJob, and M10
   its Deep Archive checks; first import is `photos_to_import`. The model-hosting box stays open:
   it doesn't block this plan.
+- 2026-12-21 — M1: storage package (`backends.py`, `crypto.py`, `generate_storage_identity`),
+  age v1.4.0 pinned by SHA-256 in the dev, prd and ml images, boto3 1.45.5 and moto 5.2.7 —
+  commit COMMIT_M1. age gate, run in the dev image: `age-keygen` defaults to post-quantum
+  (`AGE-SECRET-KEY-PQ-1…` 77 chars, `age1pq1…` recipient 1,959 chars; `-pq=false` gives classic),
+  so the §6 fallback is unused. Identity supplied through an `os.pipe()` passed as
+  `-i /dev/fd/N` (written and closed before the child starts; never argv, env or disk); `-i -`
+  also works but then the ciphertext can't come on stdin. Overhead: +1,659 B on 10 KiB (header
+  1,627), +18,027 B on 64 MiB (64 MiB encrypt 0.05 s, decrypt 0.04 s). 100 × 10 KiB, one process
+  each: encrypt 0.25 s, decrypt 0.30 s, under the 2 s stop line. `age-inspect --json` reports
+  `"postquantum":"yes"`, stanza `mlkem768x25519`. Deviations: `get_backend` builds only `S3`
+  (a location has no local root; `LocalBackend(root)` is built directly); `delete` issues one
+  `DeleteObject` per version (explicit `VersionId='null'` for pre-versioning objects) instead of
+  `DeleteObjects`, whose required checksum header providers treat differently; a wrong-MD5 test
+  was dropped because moto doesn't check `Content-MD5`; tests use a fake library until M2 adds
+  the fields. `ensure_library_keys` race moved to M2 (box added). Multipart reads a 64 MiB part
+  into memory per worker — size `STORAGE_WORKERS` with that in mind in M3. The ml image's age
+  step wasn't built (host disk full); its block is byte-identical to prd's, which built.
 
 ---
 
@@ -504,7 +521,7 @@ s3://<dev bucket>` succeeds with the development key.
 
 **Model:** session — encryption, key handling and upload integrity are the parts §6 flags.
 
-- [ ] Install the reference `age` release (v1.4.0 or newer: `age`, `age-keygen`,
+- [x] Install the reference `age` release (v1.4.0 or newer: `age`, `age-keygen`,
       `age-inspect`) in `docker/Dockerfile.prd`, `docker/Dockerfile.dev` and
       `docker/Dockerfile.ml` (the classification sidecar image added in #519), downloaded by
       version with its SHA-256 checked in the Dockerfile. Before writing `crypto.py`, confirm in
@@ -514,21 +531,21 @@ s3://<dev bucket>` succeeds with the development key.
       file); bytes of overhead on a 10 KB and a 64 MB file; seconds for 100 encrypts and 100
       decrypts of a 10 KB file. If 100 small decrypts take more than 2 seconds, stop and raise
       it: the thumbnail fetch path (§4.5) depends on this being cheap.
-- [ ] Add `boto3` and (test only) `moto[s3]` to `requirements.txt`, pinned to the current
+- [x] Add `boto3` and (test only) `moto[s3]` to `requirements.txt`, pinned to the current
       releases; confirm `pip check` is clean in the dev image.
-- [ ] `photonix/storage/backends.py`: `ObjectInfo`, `LocalBackend`, `S3Backend`, `get_backend`
+- [x] `photonix/storage/backends.py`: `ObjectInfo`, `LocalBackend`, `S3Backend`, `get_backend`
       per §4.2. `S3Backend` builds its client with `endpoint_url`, `region_name`,
       `Config(s3={'addressing_style': ...}, request_checksum_calculation=...,
       response_checksum_validation=...)`. `put_file` sends `ContentMD5` on single PUTs up to
       `STORAGE_MULTIPART_THRESHOLD` and uses multipart above. `delete` removes every version.
-- [ ] `photonix/storage/crypto.py` per §4.2, plus the settings in §4.2 in `web/settings.py` and
+- [x] `photonix/storage/crypto.py` per §4.2, plus the settings in §4.2 in `web/settings.py` and
       `web/test_settings.py` (a fixed test identity in test settings only).
-- [ ] `StorageNotConfigured` raised with the message
+- [x] `StorageNotConfigured` raised with the message
       `PHOTONIX_STORAGE_IDENTITY is not set. Generate one with: python manage.py generate_storage_identity`
       and that one-line command, which prints a new `AGE-SECRET-KEY-PQ-1...` and its recipient.
       A classic `AGE-SECRET-KEY-1...` value is rejected with
       `PHOTONIX_STORAGE_IDENTITY must be a post-quantum age identity (AGE-SECRET-KEY-PQ-1...).`
-- [ ] Tests in `tests/test_storage_backends.py` and `tests/test_storage_crypto.py` (pattern:
+- [x] Tests in `tests/test_storage_backends.py` and `tests/test_storage_crypto.py` (pattern:
       `tests/test_thumbnails.py`): round trip on both backends with `moto`; prefix is applied
       and never doubled; delete removes all versions on a versioned bucket; a truncated or
       bit-flipped age file fails to decrypt and leaves no partial output; a file encrypted for
@@ -552,6 +569,13 @@ s3://<dev bucket>` succeeds with the development key.
       the exact error string (`schema.py:1286-1295`); remove the S3 arguments from the
       mutation input and from `ui/src/lib/onboarding/graphql.ts` and `types.ts` so the client
       still type-checks.
+- [ ] `ensure_library_keys` (`crypto.py`) generates keys at most once per library: a
+      conditional `UPDATE … WHERE age_recipient = ''` (or `select_for_update`), then re-read,
+      and callers encrypt only to the recipient read back from the database. Two concurrent
+      first calls otherwise each generate a pair and the loser's objects are encrypted to a
+      recipient whose identity is never stored. Note `VersionedModel.save`
+      (`common/models.py`) drops `update_fields`, so don't rely on it. Test it with two calls
+      racing on a real `Library`.
 - [ ] Commands per §4.7: `create_storage_location`, `test_storage_location`,
       `attach_library_storage`, `export_library_key`.
 - [ ] Tests in `tests/test_storage_setup.py`: migration leaves existing rows `'L'`; a
