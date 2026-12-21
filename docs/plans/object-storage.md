@@ -1,6 +1,6 @@
 # Store libraries in encrypted S3-compatible object storage (Backblaze B2 first)
 
-**Status:** Ready to implement · **Ticket:** [#12](https://github.com/photonixapp/photonix/issues/12) · **Date:** 2026-12-20
+**Status:** In progress (`feat/object-storage`) · **Ticket:** [#12](https://github.com/photonixapp/photonix/issues/12) · **Date:** 2026-12-20
 
 Photonix can only keep photos on a local filesystem. `LibraryPath.backend_type` has had an
 `'S3'` choice since the first migration (`photonix/photos/models.py:69-72`) and the model
@@ -21,7 +21,7 @@ This plan adds a storage layer with a local and an S3 backend, keeps originals a
 (thumbnails and a 4K working copy) in object storage as [age](https://age-encryption.org)
 ciphertext, makes the app work from an empty local disk, and adds the commands to import,
 migrate, verify and export a library. It ends with the founder's instance holding all 8 TB,
-verified, with a second copy in AWS S3 Glacier Deep Archive.
+verified, with the existing restic repository in the US-region B2 account kept as the second copy.
 
 ---
 
@@ -33,25 +33,31 @@ If reality forces a deviation from the design, record it here with the reason �
 silently implement something else.
 
 <!-- - YYYY-MM-DD — M1: <one-line summary> — commit <hash> -->
+- 2026-12-21 — M0: gates checked. `ml-improvement` on `master` (#519); B2 EU Central dev bucket
+  `epix-photonix-dev` (endpoint `s3.eu-central-003.backblazeb2.com`) lists with the dev key from
+  the git-ignored `docker/storage.dev.env`. §0 answered (§2 rows dated 2026-12-21): AWS second
+  copy dropped, so M9 loses its Deep Archive bucket, IAM user, budget change and CronJob, and M10
+  its Deep Archive checks; first import is `photos_to_import`. The model-hosting box stays open:
+  it doesn't block this plan.
 
 ---
 
 ## 0. Open questions (ask before implementing)
 
-- [ ] **Decision needed:** What hostname does the founder's instance use? — **Default:**
+- [x] **Decision needed:** What hostname does the founder's instance use? — **Default:**
       `photos.epixstudios.co.uk`; any other name only changes M10's Terraform variables.
-- [ ] **Decision needed:** Where does analysis of 8 TB run? The demo plan measured the object
+- [x] **Decision needed:** Where does analysis of 8 TB run? The demo plan measured the object
       classifier at 2.6–2.7 GB RSS per process and more than 5 GiB for a full default layout
       (`docs/plans/demo-memory.md`, Progress log M5), and the cluster's cx33 nodes have 8 GB
       shared with other services. — **Default:** a dedicated autoscaled node with at least
       16 GB for the `photonix` pod, `LOW_MEMORY=1`, all classifiers on; a smaller node means
       turning the object classifier off for the import and running it afterwards.
-- [ ] **Decision needed:** The AWS budget is $25/month with a freeze offer at $75. Deep Archive
+- [x] **Decision needed:** The AWS budget is $25/month with a freeze offer at $75. Deep Archive
       for 8 TB is about $8/month (price from memory, verify on the AWS pricing page in M10).
       Raise the budget, and does the backup IAM user join `s3_freeze_users`? — **Default:**
       budget to $40; the backup user joins the freeze list, since a freeze only pauses new
       backup writes.
-- [ ] **Decision needed:** How many photos are in the 8 TB? Nobody knows until the first year
+- [x] **Decision needed:** How many photos are in the 8 TB? Nobody knows until the first year
       is restored, and it sizes the derivative storage (three JPEGs per photo). — **Default:**
       measure after the first year in M10 and record bytes per photo in the Progress log; no
       design change unless derivatives exceed 15% of original bytes.
@@ -62,7 +68,8 @@ silently implement something else.
 
 **Goal:** a library can keep its originals and derivatives in an S3-compatible bucket as age
 ciphertext, with the app serving everything from an empty local disk, and the founder's 8 TB is
-imported from restic into Backblaze B2 (EU), deep-verified, and copied to AWS Deep Archive.
+imported from restic into Backblaze B2 (EU) and deep-verified; the restic repository in the US B2
+account stays as the second copy.
 
 **Non-goals:**
 
@@ -112,9 +119,13 @@ imported from restic into Backblaze B2 (EU), deep-verified, and copied to AWS De
 | **Checksums** | Every `PhotoFile` gets `sha256` of the plaintext. Remote clients are built with `request_checksum_calculation='when_required'` and `response_checksum_validation='when_required'` unless the location overrides it, because S3-compatible providers differ on the newer checksum headers. |
 | **Deletes on object storage** | `delete()` removes every version of a key, because B2 keeps hidden versions that still bill. Only `storage_fsck --delete-orphans` and `migrate_library_storage --delete-source` delete objects in this plan. |
 | **Legacy S3 stubs** | `LibraryPath.s3_access_key_id`, `s3_secret_key` and `url` are dropped. `createLibrary` rejects `backend_type` other than `'Lo'`. |
-| **Second copy** | A nightly epix-infra CronJob runs `rclone copy` of `*/originals/` and `*/manifest/` from the B2 bucket to an S3 bucket in the `DEEP_ARCHIVE` class. It never deletes at the destination. Derivatives are not copied; they can be rebuilt. |
+| **Second copy** | No AWS copy (founder, 2026-12-21, §0 answer c). The existing restic repository in the separate US-region B2 account is the second copy and is kept after import. Derivatives are not backed up; they can be rebuilt. |
 | **Sequencing** | `ml-improvement` ([#518](https://github.com/photonixapp/photonix/issues/518)) merges to master before this branch is cut (M0). It rewrites the classifier, thumbnail and supervisord code this plan changes, and it means CLIP embeddings are computed during the one-off 8 TB analysis. |
-| **Done** | All 8 TB imported, `storage_fsck --deep` clean for the library, and the Deep Archive copy complete. Deleting the restic repo afterwards is the founder's separate decision. |
+| **Done** | All 8 TB imported and `storage_fsck --deep` clean for the library. The restic repo is kept as the second copy. |
+| **Hostname** (§0, 2026-12-21) | `photos.epixstudios.co.uk`. |
+| **Analysis node** (§0, 2026-12-21) | The `photonix` pod runs on the existing node pool, no dedicated node. So the object classifier is off during bulk imports (`LOW_MEMORY=1`) and run afterwards; requests and limits in M9 fit a cx33 node shared with other services. |
+| **AWS** (§0, 2026-12-21) | Dropped. No Deep Archive bucket, IAM user, budget change or rclone CronJob; the restic repo in the US B2 account is the second copy (see *Second copy*). |
+| **Photo count and first import** (§0, 2026-12-21) | Deferred: the NAS holding the full library is not mounted. The initial import is `/home/damian/damian-xps/photos_to_import` (1.4 GB, a mixed JPEG/raw/GIF folder on the founder's machine), copied to the instance's scratch volume in M10. Bytes per photo and derivative overhead are measured on it; the 15% derivative threshold still applies when the full library is imported. |
 | **Tests** | Unit tests use `moto` for S3. One manual smoke run against a real B2 bucket closes M9. A CI matrix against a self-hosted S3 server is in §7 (MinIO's community edition was archived in 2026, so it would be Garage or SeaweedFS). |
 
 ---
@@ -480,10 +491,10 @@ against the `epix-infra` repo, not this one.
       `master` (PR #519, 2026-12-20), so this branch starts from it.
 - [ ] The `20260719` model files from `MODELS_HOSTING.md` are hosted and listed in
       `https://photonix.org/models.json` (on 2026-12-20 it still only had the old versions).
-- [ ] Create a Backblaze B2 account in the EU Central region, a private bucket for the
+- [x] Create a Backblaze B2 account in the EU Central region, a private bucket for the
       founder's instance and a small second bucket for development, with one bucket-scoped
       application key each. Note the S3 endpoint and region shown for the bucket.
-- [ ] Hand the development bucket's endpoint, bucket name and key to the implementing session
+- [x] Hand the development bucket's endpoint, bucket name and key to the implementing session
       through the dev stack's environment file, not the repository.
 
 **Done when:** `master` contains `ml-improvement`, and `aws s3 ls --endpoint-url <endpoint>
@@ -680,15 +691,11 @@ on the B2 development library.
       image pinned by digest, database on the shared Postgres, Redis, the §0 hostname,
       `PHOTONIX_STORAGE_IDENTITY` and the B2 key as Secrets, a scratch volume for `/data`
       sized for one restored year plus caches, resource requests per the §0 node answer.
-- [ ] A Deep Archive bucket and a write-only IAM user following `s3/main.tf:159-190`, block
-      public access, versioning off; the budget and `s3_freeze_users` changes per §0.
-- [ ] A nightly CronJob running `rclone copy --immutable` of `*/originals/**` and
-      `*/manifest/**` from B2 to that bucket with `--s3-storage-class DEEP_ARCHIVE`.
 - [ ] A suspended Job template that runs `restic restore --include <year path>` from the US B2
       repository into `/data/import/<year>` on the scratch volume.
 
-**Verify:** the attached `terraform plan` shows only additions in the `photonix` namespace, the
-new bucket and IAM user, and the budget change.
+**Verify:** the attached `terraform plan` shows only additions in the `photonix` namespace.
+(The Deep Archive bucket, IAM user, budget change and rclone CronJob were dropped by §0 answer c.)
 **Done when:** the PR is open with that plan and nothing has been applied.
 
 ### M10 — Production rollout
@@ -701,14 +708,14 @@ new bucket and IAM user, and the budget change.
 - [ ] Create the location and library on the instance (`create_storage_location`,
       `attach_library_storage`), run `export_library_key` and store the output next to the
       instance identity. Do not import anything before both keys are stored.
-- [ ] First year: restore one year with the restic Job, `import_photos --delete-after-import`,
+- [ ] First import: copy `/home/damian/damian-xps/photos_to_import` (§2 *Photo count and first
+      import*) to `/data/import/initial` on the scratch volume, `import_photos --delete-after-import`,
       wait for tasks to drain, then check: timeline and search work; delete the pod and confirm
       everything loads from an empty cache; a downloaded original matches `sha256sum` of the
-      restic file; on a laptop, recover one file with only `rclone`, `age` and the stored key,
+      source file; on a laptop, recover one file with only `rclone`, `age` and the stored key,
       following `docs/storage.md`. Record photos, bytes, derivative bytes and hours taken.
-- [ ] Remaining years, one at a time, watching scratch volume usage and B2 spend after each.
-- [ ] When all years are in: `storage_fsck --deep` exits 0; the Deep Archive bucket's object
-      count and total bytes match the originals and manifests in B2.
+- [ ] When the NAS is available: the remaining library, one restic year at a time, watching scratch volume usage and B2 spend after each.
+- [ ] When all years are in: `storage_fsck --deep` exits 0.
 - [ ] Back-out, at any point before the restic repo is deleted: the restic repository is
       untouched by this plan and remains the source of truth; scale the Deployment to 0 and
       delete the B2 bucket to stop spend. First-hour watch after each import starts: pod
@@ -716,7 +723,7 @@ new bucket and IAM user, and the budget change.
 - [ ] Close out per `ticket-update` (card to Released) and `plan-implement` §3 (archive the plan).
 
 **Done when:** the founder's instance serves the whole library from B2, `storage_fsck --deep`
-is clean, the Deep Archive copy is complete, and both keys are stored outside the cluster.
+is clean, the restic repository is still intact, and both keys are stored outside the cluster.
 
 ---
 
@@ -755,9 +762,10 @@ is clean, the Deep Archive copy is complete, and both keys are stored outside th
   accepted for v1.
 - **Unencrypted locations.** `encrypted=False` goes through the same fetch-and-cache path, so it
   works, but it gets only one test (round trip in M3). Accepted for v1.
-- **Deep Archive is a last resort.** Restoring 8 TB takes hours to days and about $700 in
-  egress (from memory). It protects against losing the B2 account or bucket, not against
-  day-to-day mistakes.
+- **The second copy is the restic repo, not a live replica.** It is in a separate B2 account
+  and region, so it protects against losing the EU account or bucket, but files imported only
+  from `photos_to_import` (not in restic) have no second copy until replica locations (§7) or a
+  new restic snapshot cover them.
 - **Half-migrated libraries.** Read paths decide per file, and M7 tests a mixed library.
 - **`ml-improvement` moves the code.** §3 line numbers are from before the merge (#519); every
   box names the function as well as the line.
@@ -778,8 +786,8 @@ Follow-up slices, each a ticket in its own right:
   server), CI against Garage or SeaweedFS, migration guide. Depends on the settings UI.
 - **Hosted storage** — quotas and usage per library (#258), provisioning libraries into a
   shared instance-wide location, tenant deletion by prefix, CDN. Depends on this plan.
-- **Replica locations** — the app writes each original to a second location, replacing the
-  rclone CronJob. Depends on this plan.
+- **Replica locations** — the app writes each original to a second location, giving a
+  second copy without restic. Depends on this plan.
 - **Cold tier** — a second originals location with a storage class, archive-after-N-days, and
   a restore flow for classes that are not instant. Depends on replica locations.
 - **Index an existing bucket in place** — read-only originals left as plain files. Depends on
