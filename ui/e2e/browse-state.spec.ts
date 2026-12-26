@@ -464,6 +464,7 @@ Photo.objects.filter(id='${ids.photos[150]}').update(deleted=False)
 
   test('typed filter ids still filter', async ({ page }) => {
     await signIn(page)
+    await expect(thumbnail(page, 1)).toBeVisible()
     await page.getByTestId('search-input').fill(`tag:${ids.sunset}`)
     await expect(thumbnail(page, 1)).toHaveCount(0)
     await expect(thumbnail(page, 0)).toBeVisible()

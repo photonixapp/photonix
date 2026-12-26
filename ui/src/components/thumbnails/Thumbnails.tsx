@@ -10,6 +10,7 @@ import { useLibrariesStore } from '../../lib/libraries'
 import { useScrollRestoration } from '../../lib/scroll-restoration'
 import { usePhotoFilters, useSearchStore } from '../../lib/search'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
+import { addToast } from '../../lib/ui/store'
 import {
   GET_PHOTOS,
   PHOTOS_PER_PAGE,
@@ -200,13 +201,26 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
 
   const handleRemoveFromAlbum = useCallback(async () => {
     if (selectedIds.length === 0 || !albumId) return
-    await client.mutate({
+    const result = await client.mutate({
       mutation: REMOVE_PHOTOS_FROM_ALBUM,
       variables: { photoIds: selectedIds.join(','), albumId },
     })
     clearSelection()
     refetch()
-  }, [client, selectedIds, albumId, clearSelection, refetch])
+    // The album grid's counts are now stale
+    client.cache.modify({
+      fields: { albumList: (_existing, { DELETE }) => DELETE },
+    })
+    client.cache.gc()
+    // Albums without photos aren't listed, so say so rather than let it vanish
+    if (result.data?.removePhotosFromAlbum.albumEmpty) {
+      addToast(
+        'This album is now empty, so it’s no longer listed under Albums',
+        'info'
+      )
+      navigate({ to: '/albums', replace: true })
+    }
+  }, [client, selectedIds, albumId, clearSelection, refetch, navigate])
 
   const { ctrlKeyPressed, shiftKeyPressed } = useKeyboardSelection({
     onSelectAll: selectAll,
