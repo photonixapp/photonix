@@ -8,9 +8,13 @@ from io import BytesIO
 from pathlib import Path
 
 from django.conf import settings
-from django.contrib.auth import authenticate
+from django.contrib.auth import SESSION_KEY, authenticate
 from django.contrib.auth.models import AnonymousUser
+from django.core.management import call_command
+from django.db import IntegrityError
+from django.db.models import QuerySet
 from django.utils import timezone
+from graphql_jwt.refresh_token.utils import get_refresh_token_model
 from PIL import Image
 import pytest
 
@@ -464,7 +468,7 @@ class TestCreateUserViaInvitation:
         anon = ApiClient(user=AnonymousUser())
         errors = get_graphql_errors(anon.post_graphql(CREATE_USER_VIA_INVITATION, {
             'token': token, 'username': 'invitee3', 'password': 'short'}))
-        assert 'at least 8 characters' in errors['errors'][0]['message']
+        assert 'at least 12 characters' in errors['errors'][0]['message']
 
 
 CREATE_USER = """
@@ -745,7 +749,7 @@ DEMO_LOCKED_MUTATIONS = {
         mutation Profile { updateProfile(email: "x@example.com", firstName: "X") { ok } }
     """, lambda d: {}),
     'changePassword': ("""
-        mutation Password { changePassword(oldPassword: "demo", newPassword: "defaced123") { ok } }
+        mutation Password { changePassword(oldPassword: "demo", newPassword: "defaced-passphrase") { ok } }
     """, lambda d: {}),
     'setAvatar': ("""
         mutation Avatar($image: String!) { setAvatar(imageBase64: $image) { ok } }
@@ -777,3 +781,377 @@ class TestDemoUserLock:
             }
         """, {'libraryId': str(demo_owner['library'].id)}))
         assert content['data']['updateColorEnabled']['ok'] is True
+
+
+# --- Saves that overlap another change to the same user ---
+
+SET_USER_ACTIVE = """
+    mutation SetActive($userId: ID!, $isActive: Boolean!) {
+        adminSetUserActive(userId: $userId, isActive: $isActive) { ok }
+    }
+"""
+
+# Mutation name: a check that it still stored its own change
+USER_SAVING_MUTATIONS = {
+    'updateProfile': lambda user: user.email == 'x@example.com' and user.first_name == 'X',
+    'setAvatar': lambda user: user.avatar_updated_at is not None,
+    'clearAvatar': lambda user: user.avatar_updated_at is None,
+    'createLibraryOnboarding': lambda user: user.has_created_library,
+    'PhotoImporting': lambda user: user.has_configured_importing,
+    'imageAnalysis': lambda user: user.has_configured_image_analysis,
+    'adminSetUserActive': lambda user: not user.is_active,
+}
+
+
+class TestOverlappingUserSaves:
+    def change_before_save(self, monkeypatch, **changes):
+        """Have another request store changes just before each save()."""
+        save = User.save
+
+        def changed_then_save(user, **kwargs):
+            User.objects.filter(pk=user.pk).update(**changes)
+            save(user, **kwargs)
+        monkeypatch.setattr(User, 'save', changed_then_save)
+
+    @pytest.mark.parametrize('name', list(USER_SAVING_MUTATIONS))
+    def test_new_password_survives(self, owner_membership, monkeypatch, name):
+        user = owner_membership.user
+        User.objects.filter(pk=user.pk).update(
+            has_created_library=False, has_configured_importing=False,
+            has_configured_image_analysis=False,
+            avatar_updated_at=timezone.now() if name == 'clearAvatar' else None)
+        if name == 'adminSetUserActive':
+            client = ApiClient(user=UserFactory(is_staff=True))
+            query, variables = SET_USER_ACTIVE, {'userId': str(user.pk), 'isActive': False}
+        else:
+            client = ApiClient(user=user)
+            query, variables = DEMO_LOCKED_MUTATIONS[name]
+            variables = variables({
+                'membership': owner_membership, 'library': owner_membership.library,
+                'path': owner_membership.library.paths.first()})
+        self.change_before_save(monkeypatch, password='newer-hash')
+        content = get_graphql_content(client.post_graphql(query, variables))
+        assert list(content['data'].values())[0]['ok'] is True
+        user.refresh_from_db()
+        assert user.password == 'newer-hash'
+        assert USER_SAVING_MUTATIONS[name](user)
+
+    def test_change_password_leaves_the_account_switched_off(self, db, monkeypatch):
+        user = user_with_password(GOOD_PASSWORD)
+        self.change_before_save(monkeypatch, is_active=False)
+        content = get_graphql_content(ApiClient(user=user).post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': GOOD_PASSWORD, 'newPassword': 'amber-meadow-bicycle'}))
+        assert content['data']['changePassword']['ok'] is True
+        user.refresh_from_db()
+        assert user.is_active is False
+        assert user.check_password('amber-meadow-bicycle')
+
+
+# --- Tokens after onboarding ---
+
+class TestAfterSignup:
+    NO_TOKENS = {'token': None, 'refreshToken': None}
+
+    def after_signup(self, client):
+        content = get_graphql_content(client.post_graphql('{ afterSignup { token refreshToken } }'))
+        return content['data']['afterSignup']
+
+    def assert_no_tokens(self, client):
+        before = get_refresh_token_model().objects.count()
+        assert self.after_signup(client) == self.NO_TOKENS
+        assert get_refresh_token_model().objects.count() == before
+
+    def onboarding_step(self, client, name, membership):
+        query, variables = DEMO_LOCKED_MUTATIONS[name]
+        details = {'membership': membership}
+        if membership.library_id:
+            details.update(library=membership.library, path=membership.library.paths.first())
+        content = get_graphql_content(client.post_graphql(query, variables(details)))
+        assert list(content['data'].values())[0]['ok'] is True
+
+    def session_client(self, user):
+        """A browser holding both an access token and the session createUser starts."""
+        client = ApiClient(user=user)
+        client.force_login(user, backend='graphql_jwt.backends.JSONWebTokenBackend')
+        return client
+
+    @pytest.mark.parametrize('demo', [False, True])
+    def test_onboarding_ends_with_working_tokens(self, db, monkeypatch, demo):
+        if demo:
+            UserFactory(username='demo')
+            monkeypatch.setattr('photonix.web.utils.demo_mode_enabled', lambda: True)
+            monkeypatch.setattr('photonix.accounts.schema.demo_mode_enabled', lambda: True)
+        client = ApiClient(user=AnonymousUser())
+        get_graphql_content(client.post_graphql(CREATE_USER, {
+            'username': NEW_USERNAME, 'password': GOOD_PASSWORD, 'password1': GOOD_PASSWORD}))
+        user = User.objects.get(username=NEW_USERNAME)
+        self.onboarding_step(client, 'createLibraryOnboarding', LibraryUser(user=user))
+        membership = LibraryUser.objects.get(user=user)
+        self.onboarding_step(client, 'PhotoImporting', membership)
+        self.assert_no_tokens(client)
+        self.onboarding_step(client, 'imageAnalysis', membership)
+
+        tokens = self.after_signup(client)
+        assert tokens['token']
+
+        # The tokens replace the session
+        self.assert_no_tokens(client)
+        profile = '{ profile { username } }'
+        errors = get_graphql_errors(client.post_graphql(profile))
+        assert errors['errors'][0]['message'] == 'Not logged in'
+
+        content = get_graphql_content(client.post_graphql(
+            profile, HTTP_AUTHORIZATION=f"JWT {tokens['token']}"))
+        assert content['data']['profile']['username'] == NEW_USERNAME
+        content = get_graphql_content(ApiClient(user=AnonymousUser()).post_graphql("""
+            mutation Refresh($token: String!) {
+                refreshToken(refreshToken: $token) { token payload }
+            }
+        """, {'token': tokens['refreshToken']}))
+        assert content['data']['refreshToken']['payload']['username'] == NEW_USERNAME
+
+    def test_access_token_alone_gets_no_tokens(self, db):
+        self.assert_no_tokens(ApiClient(user=UserFactory()))
+
+    def test_access_token_cannot_be_turned_into_a_session(self, owner_membership):
+        # Accounts made by create_admin_from_env sign in before this flag is set
+        user = owner_membership.user
+        user.has_configured_image_analysis = False
+        user.save()
+        client = ApiClient(user=user)
+        self.onboarding_step(client, 'imageAnalysis', owner_membership)
+        assert SESSION_KEY not in client.session
+        self.assert_no_tokens(client)
+
+    def test_changing_password_gives_an_access_token_no_session(self, db):
+        user = user_with_password(GOOD_PASSWORD)
+        client = ApiClient(user=user)
+        content = get_graphql_content(client.post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': GOOD_PASSWORD, 'newPassword': 'amber-meadow-bicycle'}))
+        assert content['data']['changePassword']['ok'] is True
+        assert SESSION_KEY not in client.session
+        self.assert_no_tokens(client)
+
+    def test_session_from_before_a_password_change_gets_no_tokens(self, db):
+        user = user_with_password(GOOD_PASSWORD)
+        assert self.after_signup(self.session_client(user))['token']
+        client = self.session_client(user)
+        user.set_password('amber-meadow-bicycle')
+        user.save()
+        self.assert_no_tokens(client)
+
+    def test_session_of_deactivated_user_gets_no_tokens(self, db):
+        user = UserFactory()
+        assert self.after_signup(self.session_client(user))['token']
+        client = self.session_client(user)
+        user.is_active = False
+        user.save()
+        self.assert_no_tokens(client)
+
+
+# --- Password rules ---
+
+# Each entry breaks exactly one rule for the account NEW_USERNAME
+NEW_USERNAME = 'carolsmithson'
+GOOD_PASSWORD = 'quiet-harbour-lantern'
+REFUSED_PASSWORDS = {
+    'short': ('short-pw-11', 'at least 12 characters'),
+    'common': ('password1234', 'too common'),
+    'digits': ('830274619385', 'entirely numeric'),
+    'username-like': ('carolsmithson1', 'too similar to the username'),
+}
+
+CHANGE_PASSWORD = """
+    mutation Change($oldPassword: String!, $newPassword: String!) {
+        changePassword(oldPassword: $oldPassword, newPassword: $newPassword) { ok }
+    }
+"""
+
+ADMIN_CREATE_USER = """
+    mutation Create($username: String!, $password: String!, $email: String) {
+        adminCreateUser(username: $username, password: $password, email: $email) { ok }
+    }
+"""
+
+
+def user_with_password(password, **kwargs):
+    user = UserFactory(**kwargs)
+    user.set_password(password)
+    user.save()
+    return user
+
+
+def invitation_for(membership):
+    response = ApiClient(user=membership.user).post_graphql(
+        CREATE_INVITATION, {'libraryId': str(membership.library.id)})
+    return get_graphql_content(response)['data']['createLibraryInvitation']['invitation']['id']
+
+
+@pytest.mark.parametrize('rule', list(REFUSED_PASSWORDS))
+class TestPasswordRules:
+    def test_create_user(self, db, rule):
+        password, message = REFUSED_PASSWORDS[rule]
+        errors = get_graphql_errors(ApiClient(user=AnonymousUser()).post_graphql(CREATE_USER, {
+            'username': NEW_USERNAME, 'password': password, 'password1': password}))
+        assert message in errors['errors'][0]['message']
+        assert not User.objects.exists()
+
+    def test_admin_create_user(self, db, rule):
+        password, message = REFUSED_PASSWORDS[rule]
+        staff = UserFactory(is_staff=True)
+        errors = get_graphql_errors(ApiClient(user=staff).post_graphql(ADMIN_CREATE_USER, {
+            'username': NEW_USERNAME, 'password': password}))
+        assert message in errors['errors'][0]['message']
+        assert not User.objects.filter(username=NEW_USERNAME).exists()
+
+    def test_create_user_via_invitation(self, owner_membership, rule):
+        password, message = REFUSED_PASSWORDS[rule]
+        token = invitation_for(owner_membership)
+        errors = get_graphql_errors(ApiClient(user=AnonymousUser()).post_graphql(
+            CREATE_USER_VIA_INVITATION,
+            {'token': token, 'username': NEW_USERNAME, 'password': password}))
+        assert message in errors['errors'][0]['message']
+        assert not User.objects.filter(username=NEW_USERNAME).exists()
+        assert LibraryInvitation.get_valid(token) is not None
+
+    def test_change_password(self, db, rule):
+        password, message = REFUSED_PASSWORDS[rule]
+        user = user_with_password(GOOD_PASSWORD, username=NEW_USERNAME)
+        errors = get_graphql_errors(ApiClient(user=user).post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': GOOD_PASSWORD, 'newPassword': password}))
+        assert message in errors['errors'][0]['message']
+        user.refresh_from_db()
+        assert user.check_password(GOOD_PASSWORD)
+
+
+class TestPasswordRuleDetails:
+    @pytest.mark.parametrize('field,value', [
+        ('first_name', 'Bartholomew'),
+        ('last_name', 'Featherstonehaugh'),
+        ('email', 'marigold.pennyworth@example.com'),
+    ])
+    def test_new_password_is_compared_with_name_and_email(self, db, field, value):
+        user = user_with_password(GOOD_PASSWORD, **{field: value})
+        password = value.split('@')[0] + '1'
+        errors = get_graphql_errors(ApiClient(user=user).post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': GOOD_PASSWORD, 'newPassword': password}))
+        assert 'too similar to the' in errors['errors'][0]['message']
+
+    def test_admin_create_user_compares_with_email(self, db):
+        staff = UserFactory(is_staff=True)
+        errors = get_graphql_errors(ApiClient(user=staff).post_graphql(ADMIN_CREATE_USER, {
+            'username': 'someone', 'password': 'marigold.pennyworth1',
+            'email': 'marigold.pennyworth@example.com'}))
+        assert 'too similar to the email' in errors['errors'][0]['message']
+
+    def test_create_user_checks_fields_match_first(self, db):
+        errors = get_graphql_errors(ApiClient(user=AnonymousUser()).post_graphql(CREATE_USER, {
+            'username': NEW_USERNAME, 'password': GOOD_PASSWORD, 'password1': 'short'}))
+        assert 'do not match' in errors['errors'][0]['message']
+        assert not User.objects.exists()
+
+    def test_wrong_old_password_is_reported_before_new_password(self, db):
+        user = user_with_password(GOOD_PASSWORD)
+        content = get_graphql_content(ApiClient(user=user).post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': 'not-the-password', 'newPassword': 'a'}))
+        assert content['data']['changePassword']['ok'] is False
+        user.refresh_from_db()
+        assert user.check_password(GOOD_PASSWORD)
+
+    def test_existing_short_password_still_works_and_can_be_changed(self, db):
+        user = user_with_password('short')
+        content = get_graphql_content(ApiClient(user=AnonymousUser()).post_graphql("""
+            mutation Login($username: String!, $password: String!) {
+                tokenAuth(username: $username, password: $password) { token }
+            }
+        """, {'username': user.username, 'password': 'short'}))
+        assert content['data']['tokenAuth']['token']
+        content = get_graphql_content(ApiClient(user=user).post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': 'short', 'newPassword': GOOD_PASSWORD}))
+        assert content['data']['changePassword']['ok'] is True
+        user.refresh_from_db()
+        assert user.check_password(GOOD_PASSWORD)
+
+
+class TestCreateAdminFromEnv:
+    def run(self, monkeypatch, password):
+        monkeypatch.setenv('ADMIN_USERNAME', NEW_USERNAME)
+        if password is None:
+            monkeypatch.delenv('ADMIN_PASSWORD', raising=False)
+        else:
+            monkeypatch.setenv('ADMIN_PASSWORD', password)
+        call_command('create_admin_from_env')
+
+    def test_good_password_creates_admin(self, db, monkeypatch):
+        self.run(monkeypatch, GOOD_PASSWORD)
+        user = User.objects.get(username=NEW_USERNAME)
+        assert user.is_staff and user.has_set_personal_info
+        assert user.check_password(GOOD_PASSWORD)
+
+    @pytest.mark.parametrize('rule', list(REFUSED_PASSWORDS))
+    def test_refused_password_creates_nothing(self, db, monkeypatch, capsys, rule):
+        password, message = REFUSED_PASSWORDS[rule]
+        with pytest.raises(SystemExit) as exit_info:
+            self.run(monkeypatch, password)
+        assert exit_info.value.code == 1
+        assert message in capsys.readouterr().out
+        assert not User.objects.exists()
+
+    def test_missing_password_fails_for_new_admin(self, db, monkeypatch):
+        with pytest.raises(SystemExit) as exit_info:
+            self.run(monkeypatch, None)
+        assert exit_info.value.code == 1
+        assert not User.objects.exists()
+
+    @pytest.mark.parametrize('password', [None, 'short', 'another-fine-passphrase'])
+    def test_existing_user_is_left_alone(self, db, monkeypatch, capsys, password):
+        user_with_password(GOOD_PASSWORD, username=NEW_USERNAME)
+        self.run(monkeypatch, password)  # Returns normally, so exit status 0
+        assert 'already exists' in capsys.readouterr().out
+        assert User.objects.get().check_password(GOOD_PASSWORD)
+
+    def test_user_created_concurrently_is_left_alone(self, db, monkeypatch, capsys):
+        user_with_password(GOOD_PASSWORD, username=NEW_USERNAME)
+        real_exists = QuerySet.exists
+        missed = []
+
+        def exists_missing_the_first_time(queryset):
+            if queryset.model is User and not missed:
+                missed.append(True)
+                return False
+            return real_exists(queryset)
+
+        monkeypatch.setattr(QuerySet, 'exists', exists_missing_the_first_time)
+        self.run(monkeypatch, 'another-fine-passphrase')  # Exit status 0
+        assert missed
+        assert 'already exists' in capsys.readouterr().out
+        assert User.objects.get().check_password(GOOD_PASSWORD)
+
+    def test_other_integrity_errors_still_fail(self, db, monkeypatch):
+        def fail(*args, **kwargs):
+            raise IntegrityError('some other constraint')
+
+        monkeypatch.setattr(User, 'save', fail)
+        with pytest.raises(IntegrityError):
+            self.run(monkeypatch, GOOD_PASSWORD)
+
+
+class TestCreateUserCommand:
+    def test_refused_password_is_asked_for_again(self, db, monkeypatch, capsys):
+        module = 'photonix.photos.management.commands.create_user'
+        answers = iter(['password1234', GOOD_PASSWORD])
+        monkeypatch.setattr(f'{module}.getpass', lambda prompt: next(answers))
+        # Library assignment is interactive and not under test
+        monkeypatch.setattr(f'{module}.Command.show_libraries_list', lambda self, user: None)
+        call_command('create_user', username=NEW_USERNAME, password='short-pw-11')
+        out = capsys.readouterr().out
+        assert 'at least 12 characters' in out and 'too common' in out
+        assert User.objects.get().check_password(GOOD_PASSWORD)
+
+    def test_password_is_compared_with_the_username(self, db, monkeypatch, capsys):
+        module = 'photonix.photos.management.commands.create_user'
+        monkeypatch.setattr(f'{module}.getpass', lambda prompt: GOOD_PASSWORD)
+        monkeypatch.setattr(f'{module}.Command.show_libraries_list', lambda self, user: None)
+        call_command('create_user', username=NEW_USERNAME, password='carolsmithson1')
+        assert 'too similar to the username' in capsys.readouterr().out
+        assert User.objects.get().check_password(GOOD_PASSWORD)

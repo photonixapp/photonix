@@ -184,7 +184,7 @@ existing `change_password` guard).
 | `updateProfile` | `(email, firstName, lastName) → { ok, profile }` | self only; Django email validation; unverified (§2) |
 | `setAvatar` | `(imageBase64: String!) → { ok, avatarUrl }` | self only; ≤2MB decoded; server re-encodes 256px JPEG; rejects non-images |
 | `clearAvatar` | `→ { ok }` | deletes file, nulls timestamp |
-| `adminCreateUser` | `(username, password, email) → { ok, user }` | `is_staff` only; same validation as signup (unique, len≥8) |
+| `adminCreateUser` | `(username, password, email) → { ok, user }` | `is_staff` only; same validation as signup (unique username; `AUTH_PASSWORD_VALIDATORS` rules, 12+ characters) |
 | `adminSetUserActive` | `(userId, isActive) → { ok }` | `is_staff` only; cannot deactivate self |
 
 ### 6.2 Libraries (`photonix/photos/schema.py`)

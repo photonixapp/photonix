@@ -132,7 +132,7 @@ test.describe.serial('Onboarding Flow', () => {
     await page.getByTestId('password-confirm-input').fill('short')
     await page.getByTestId('submit-button').click()
 
-    await expect(page.getByText('Password must be at least 8 characters')).toBeVisible()
+    await expect(page.getByText('Password must be at least 12 characters')).toBeVisible()
   })
 
   test('validates password confirmation matches', async ({ page }) => {
