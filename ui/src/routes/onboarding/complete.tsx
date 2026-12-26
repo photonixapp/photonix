@@ -1,6 +1,6 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQuery } from '@apollo/client/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { OnboardingCard } from '../../components/onboarding'
 import { Button } from '../../components/ui'
 import {
@@ -8,48 +8,47 @@ import {
   type AfterSignupResponse,
   useOnboardingStore,
 } from '../../lib/onboarding'
+import { apolloClient } from '../../lib/apollo-client'
 import { useAuth } from '../../lib/auth/auth-context'
-import { setAccessToken } from '../../lib/auth/auth-store'
-import { setRefreshTokenCookie } from '../../lib/auth/token-refresh'
 
 export const Route = createFileRoute('/onboarding/complete')({
   component: OnboardingComplete,
 })
 
 function OnboardingComplete() {
+  const navigate = useNavigate()
   const [redirecting, setRedirecting] = useState(false)
+  // The server hands out tokens once, so sign in once
+  const signingIn = useRef(false)
   const { reset } = useOnboardingStore()
-  const { refreshUser } = useAuth()
+  const { signInWithTokens } = useAuth()
 
-  const { data, loading, error } = useQuery<AfterSignupResponse>(AFTER_SIGNUP)
+  const { data, loading, error } = useQuery<AfterSignupResponse>(AFTER_SIGNUP, {
+    fetchPolicy: 'no-cache',
+  })
 
   useEffect(() => {
-    if (data?.afterSignup) {
-      const { token, refreshToken } = data.afterSignup
-      if (!token || !refreshToken) {
-        // Nothing to sign in with; the app decides where to go from here
-        window.location.replace('/')
-        return
-      }
-
-      // Store tokens - decode JWT to get expiry
-      const payload = JSON.parse(atob(token.split('.')[1]))
-      setAccessToken(token, payload.exp)
-      setRefreshTokenCookie(refreshToken)
-
-      // Clear onboarding state
-      reset()
-
-      // Refresh user context and redirect
-      setRedirecting(true)
-      refreshUser()
-
-      // Full page reload to ensure clean state
-      setTimeout(() => {
-        window.location.href = '/'
-      }, 2000)
+    if (!data?.afterSignup || signingIn.current) return
+    const { token, refreshToken } = data.afterSignup
+    if (!token || !refreshToken) {
+      // Nothing to sign in with; the app decides where to go from here
+      window.location.replace('/')
+      return
     }
-  }, [data, reset, refreshUser])
+    signingIn.current = true
+
+    async function signIn(token: string, refreshToken: string) {
+      setRedirecting(true)
+      // Clear onboarding state, and anything cached for an earlier sign-in
+      reset()
+      await apolloClient.clearStore().catch(() => {})
+      signInWithTokens(token, refreshToken)
+
+      // No page reload: the access token is only held in memory
+      setTimeout(() => navigate({ to: '/' }), 2000)
+    }
+    signIn(token, refreshToken)
+  }, [data, reset, signInWithTokens, navigate])
 
   if (loading) {
     return (
