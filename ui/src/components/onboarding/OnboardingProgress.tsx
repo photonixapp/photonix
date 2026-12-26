@@ -47,7 +47,7 @@ export function OnboardingProgress({ currentStep }: OnboardingProgressProps) {
               {index < ONBOARDING_STEPS.length - 1 && (
                 <div
                   className={`
-                    mx-2 h-0.5 w-8
+                    mx-2 h-0.5 w-8 max-sm:mx-1 max-sm:w-4
                     ${isCompleted ? 'bg-green-600' : 'bg-neutral-700'}
                   `}
                 />

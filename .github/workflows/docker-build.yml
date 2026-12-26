@@ -180,6 +180,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            PHOTONIX_VERSION=${{ steps.meta.outputs.version }}
+            PHOTONIX_COMMIT=${{ github.sha }}
           cache-from: type=gha,scope=prod
           cache-to: type=gha,mode=max,scope=prod
       -
