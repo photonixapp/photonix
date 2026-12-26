@@ -7,6 +7,7 @@ import { AddTagModal } from './AddTagModal'
 import { useKeyboardSelection } from './hooks/useKeyboardSelection'
 import { useInfiniteScroll } from './hooks/useInfiniteScroll'
 import { useLibrariesStore } from '../../lib/libraries'
+import { NoLibraryMessage } from '../NoLibraryMessage'
 import { usePhotoFilters, useSearchStore } from '../../lib/search'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
 import {
@@ -296,7 +297,7 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
   if (!activeLibraryId) {
     return (
       <div className="p-10 text-neutral-400">
-        Select a library to view photos.
+        <NoLibraryMessage />
       </div>
     )
   }

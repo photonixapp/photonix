@@ -78,10 +78,7 @@ def create_configured_user(username, password, email=''):
     """Create a user that skips the first-run wizard (instance already set up)."""
     user = User(username=username, email=email or '')
     user.set_password(password)
-    user.has_set_personal_info = True
-    user.has_created_library = True
-    user.has_configured_importing = True
-    user.has_configured_image_analysis = True
+    user.mark_setup_finished()
     user.save()
     return user
 
@@ -193,7 +190,6 @@ class Query(graphene.ObjectType):
         return User.objects.order_by('date_joined')
 
     def resolve_environment(self, info):
-        user = User.objects.first()
         demo = os.environ.get('DEMO', '').lower() in ('1', 'true', 'yes')
         sample_data = demo or os.environ.get('SAMPLE_DATA', '').lower() in ('1', 'true', 'yes')
         # Stored-results mode: the demo serves analysis from a fixture with no classifiers.
@@ -202,49 +198,44 @@ class Query(graphene.ObjectType):
         analysis_disabled = (os.environ.get('CLASSIFICATION_DISABLED') == '1' and
                              demo_mode_enabled() and not is_dev_environment())
 
-        if user and user.has_set_personal_info and \
-            user.has_created_library and user.has_configured_importing and \
-                user.has_configured_image_analysis:
+        environment = {
+            'demo': demo,
+            'sample_data': sample_data,
+            'analysis_disabled': analysis_disabled,
+            'first_run': False,
+        }
+
+        # A wizard this browser is part way through stays open even if an account
+        # made meanwhile by the operator counts as finished setup.
+        user = None if demo else get_setup_user(info.context)
+        if not user:
+            if User.setup_finished():
+                return environment
+            if not User.objects.exists():
+                return {**environment, 'first_run': True, 'form': 'has_set_personal_info'}
+            # With accounts but no sign-in there is no step the caller could take,
+            # and sending them to one would keep them from the login form.
+            user = info.context.user
+            if not user.is_authenticated:
+                return environment
+
+        environment['first_run'] = True
+        if not user.has_created_library:
+            return {**environment, 'form': 'has_created_library', 'user_id': user.id}
+        if not user.has_configured_importing:
             return {
-                'demo': demo,
-                'sample_data': sample_data,
-                'analysis_disabled': analysis_disabled,
-                'first_run': False,
+                **environment,
+                'form': 'has_configured_importing', 'user_id': user.id,
+                'library_id': Library.objects.filter(users__user=user)[0].id,
+                'library_path_id': LibraryPath.objects.filter(library__users__user=user)[0].id
             }
-        else:
-            if not user or not user.is_authenticated:
-                return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
-                    'first_run': True,
-                    'form': 'has_set_personal_info'}
-            if not user.has_created_library:
-                return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
-                    'first_run': True,
-                    'form': 'has_created_library', 'user_id': user.id}
-            if not user.has_configured_importing:
-                return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
-                    'first_run': True,
-                    'form': 'has_configured_importing', 'user_id': user.id,
-                    'library_id': Library.objects.filter(users__user=user)[0].id,
-                    'library_path_id': LibraryPath.objects.filter(library__users__user=user)[0].id
-                }
-            if not user.has_configured_image_analysis:
-                return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
-                    'first_run': True,
-                    'form': 'has_configured_image_analysis', 'user_id': user.id,
-                    'library_id': Library.objects.filter(users__user=user)[0].id,
-                }
+        if not user.has_configured_image_analysis:
+            return {
+                **environment,
+                'form': 'has_configured_image_analysis', 'user_id': user.id,
+                'library_id': Library.objects.filter(users__user=user)[0].id,
+            }
+        return {**environment, 'first_run': False}
 
     def resolve_after_signup(self, info):
         '''Exchange the session started by createUser for tokens once onboarding is finished.'''

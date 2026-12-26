@@ -921,7 +921,7 @@ class TestAfterSignup:
         self.assert_no_tokens(ApiClient(user=UserFactory()))
 
     def test_access_token_cannot_be_turned_into_a_session(self, owner_membership):
-        # Accounts made by create_admin_from_env sign in before this flag is set
+        # Older versions of create_admin_from_env left this flag off
         user = owner_membership.user
         user.has_configured_image_analysis = False
         user.save()

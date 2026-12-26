@@ -9,7 +9,7 @@ from photonix.photos.models import Library, LibraryPath, LibraryUser
 
 # Clean up any test user and their data
 # The blank one is what the blank-username test creates if it ever gets through
-for username in ['onboardingadmin', 'onboardingrenamed', 'admin', '   ']:
+for username in ['onboardingadmin', 'onboardingrenamed', 'onboardingenvadmin', 'admin', '   ']:
     try:
         user = User.objects.get(username=username)
         library_ids = list(LibraryUser.objects.filter(user=user).values_list('library_id', flat=True))
@@ -162,6 +162,34 @@ print(RefreshToken.objects.filter(token='${cookie?.value}', revoked__isnull=True
         await expect(page).toHaveURL(/\/login/)
       }
     }
+  })
+
+  test('an ADMIN_PASSWORD admin signs in and creates a library', async ({ page }) => {
+    // What system/run.sh does at startup when ADMIN_PASSWORD is set
+    runDjangoCommand(`
+import os
+from django.core.management import call_command
+os.environ.update(ADMIN_USERNAME='onboardingenvadmin', ADMIN_PASSWORD='testpassword123')
+call_command('create_admin_from_env')
+`)
+
+    await page.goto('/')
+    await expect(page).toHaveURL(/\/login/)
+    await page.getByTestId('username-input').fill('onboardingenvadmin')
+    await page.getByTestId('password-input').fill('testpassword123')
+    await page.getByTestId('login-button').click()
+
+    const noLibraries = page.getByTestId('no-libraries')
+    await expect(noLibraries).toContainText('No libraries yet.')
+    await noLibraries.getByRole('link', { name: 'Settings > Libraries' }).click()
+    await page.getByTestId('new-library-button').click()
+    await page.getByTestId('new-library-name-input').fill('Env Photos')
+    await page.getByTestId('new-library-save').click()
+    await expect(page).toHaveURL(/\/settings\/libraries\/.+/)
+
+    await page.getByTestId('settings-back-button').click()
+    await expect(page.getByTestId('thumbnails-grid')).toBeVisible()
+    await expect(noLibraries).not.toBeVisible()
   })
 
   test('refuses a blank username on its field', async ({ page }) => {

@@ -50,6 +50,7 @@ class Command(BaseCommand):
             self.validate_password(username)
         else:
             user.set_password(password)
+            user.mark_setup_finished()
             user.save()
             print(f'\nUser created with name "{username}"')
             self.show_libraries_list(user)
