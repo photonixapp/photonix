@@ -54,6 +54,15 @@ export const useOnboardingStore = create<OnboardingState>()(
     }),
     {
       name: 'photonix-onboarding',
+      version: 1,
+      // Version 0 saved the password; drop it
+      migrate: (persisted) => {
+        const state = persisted as OnboardingState
+        const formData: Record<string, unknown> = { ...state.formData }
+        delete formData.password
+        delete formData.passwordConfirm
+        return { ...state, formData }
+      },
     }
   )
 )

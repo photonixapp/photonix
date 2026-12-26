@@ -18,7 +18,9 @@ from graphql_jwt.shortcuts import create_refresh_token, get_token
 import graphql_jwt
 from PIL import Image, ImageOps
 
-from photonix.accounts.sessions import ObtainJSONWebToken, lock_sign_in, revoke_refresh_tokens
+from photonix.accounts.sessions import (
+    SETUP_LIBRARY_KEY, SETUP_USER_KEY, ObtainJSONWebToken, get_setup_user, lock_sign_in,
+    revoke_refresh_tokens)
 from photonix.photos.models import Library, LibraryInvitation, LibraryPath, LibraryUser
 from photonix.photos.utils.demo import is_dev_environment
 from photonix.web.utils import demo_mode_enabled, demo_user_locked
@@ -58,11 +60,16 @@ def validate_new_password(password, user=None):
         raise GraphQLError(' '.join(error.messages))
 
 
-def validate_new_username(username):
+def validate_new_username(username, user=None):
+    """Return the cleaned username. Pass the account when renaming it."""
     username = username.strip()
     if not username:
         raise GraphQLError('Username is required!')
-    if User.objects.filter(username=username).exists():
+    max_length = User._meta.get_field('username').max_length
+    if len(username) > max_length:
+        raise GraphQLError(f'Username is too long (maximum {max_length} characters)!')
+    others = User.objects.exclude(pk=user.pk) if user else User.objects.all()
+    if others.filter(username=username).exists():
         raise GraphQLError('Username already exists!')
     return username
 
@@ -79,6 +86,26 @@ def create_configured_user(username, password, email=''):
     return user
 
 
+def update_setup_user(info, user, username, password, password1):
+    """Apply a resubmitted first wizard step to the account it created."""
+    if demo_user_locked(user):
+        raise GraphQLError('Account cannot be changed in demo mode!')
+    username = validate_new_username(username, user)
+    if password != password1:
+        raise GraphQLError('Password fields do not match!')
+    user.username = username
+    validate_new_password(password, user)
+    with transaction.atomic():
+        if not lock_sign_in(user):
+            raise GraphQLError('Not logged in')
+        user.set_password(password)
+        user.save(update_fields=['username', 'password'])
+    # Keeps the wizard's session, which the new password would otherwise end
+    info.context.user = user
+    update_session_auth_hash(info.context, user)
+    return user
+
+
 class CreateUser(graphene.Mutation):
     class Arguments:
         username = graphene.String(required=True)
@@ -87,21 +114,25 @@ class CreateUser(graphene.Mutation):
 
     has_set_personal_info = graphene.Boolean()
     user_id = graphene.ID()
+    username = graphene.String()
     ok = graphene.Boolean()
 
     @staticmethod
     def mutate(self, info, username, password, password1):
-        # Open signup is only for genuine first-run setup. Afterwards accounts
-        # come from adminCreateUser or createUserViaInvitation. Demo instances
-        # stay open — they are sandboxes and reset periodically.
-        first_user = not User.objects.exists()
-        if not first_user and not demo_mode_enabled():
-            raise GraphQLError('Signup is only available during first-run setup')
-        if User.objects.filter(username=username).exists():
-            raise GraphQLError('Username already exists!')
-        elif password != password1:
-            raise GraphQLError('Password fields do not match!')
+        # Going back in the wizard edits the account instead of adding one
+        setup_user = get_setup_user(info.context)
+        if setup_user:
+            user = update_setup_user(info, setup_user, username, password, password1)
         else:
+            # Open signup is only for genuine first-run setup. Afterwards accounts
+            # come from adminCreateUser or createUserViaInvitation. Demo instances
+            # stay open — they are sandboxes and reset periodically.
+            first_user = not User.objects.exists()
+            if not first_user and not demo_mode_enabled():
+                raise GraphQLError('Signup is only available during first-run setup')
+            username = validate_new_username(username)
+            if password != password1:
+                raise GraphQLError('Password fields do not match!')
             user = User(username=username)
             validate_new_password(password1, user)
             user.set_password(password1)
@@ -119,9 +150,11 @@ class CreateUser(graphene.Mutation):
                     break
             if hasattr(user, 'backend'):
                 login(info.context, user)
+                info.context.session[SETUP_USER_KEY] = str(user.pk)
+                info.context.session.pop(SETUP_LIBRARY_KEY, None)
         return CreateUser(
             has_set_personal_info=user.has_set_personal_info,
-            ok=True, user_id=user.id)
+            ok=True, user_id=user.id, username=user.username)
 
 
 class Environment(graphene.ObjectType):
