@@ -5,9 +5,16 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
+from asgiref.sync import async_to_sync
+from django.contrib.auth import authenticate
+from django.contrib.auth.hashers import PBKDF2PasswordHasher
+from django.contrib.auth.models import AnonymousUser
+from graphql_jwt.refresh_token.utils import get_refresh_token_model
+from graphql_jwt.shortcuts import create_refresh_token
 import pytest
 
-from .factories import LibraryUserFactory
+from .conftest import ApiClient
+from .factories import LibraryUserFactory, UserFactory
 from .utils import get_graphql_content
 from photonix.photos.models import Tag, PhotoTag, Library, LibraryPath, Photo
 from photonix.photos.utils.db import record_photo
@@ -443,21 +450,219 @@ class TestGraphQL(unittest.TestCase):
         assert response.status_code == 200
         assert tuple(tuple(data.values())[0].values())[0].get('ok')
 
-    def test_after_signup_api(self):
-        """Test after signup api response."""
-        query = """
-            {
-              afterSignup {
-                token
-                refreshToken
-              }
+    CHANGE_PASSWORD = """
+        mutation changePassword($oldPassword: String!, $newPassword: String!) {
+            changePassword(oldPassword: $oldPassword, newPassword: $newPassword) { ok refreshToken }
+        }
+    """
+    NEW_PASSWORD = 'amber-meadow-bicycle'
+
+    def change_password(self, old_password, new_password=NEW_PASSWORD):
+        response = self.api_client.post_graphql(
+            self.CHANGE_PASSWORD, {'oldPassword': old_password, 'newPassword': new_password})
+        return get_graphql_content(response)['data']['changePassword']
+
+    def refresh(self, token):
+        """Refresh as a separate device. Returns the response's JSON."""
+        return ApiClient(user=AnonymousUser()).post_graphql("""
+            mutation Refresh($token: String!) {
+                refreshToken(refreshToken: $token) { token refreshToken }
             }
-        """
-        response = self.api_client.post_graphql(query)
-        data = get_graphql_content(response)
-        assert response.status_code == 200
-        assert tuple(tuple(data.values())[0].values())[0].get('token')
-        assert tuple(tuple(data.values())[0].values())[0].get('refreshToken')
+        """, {'token': token}).json()
+
+    def assert_live(self, token):
+        """Checked in the database because refreshing would use the token up."""
+        assert get_refresh_token_model().objects.filter(token=token, revoked__isnull=True).exists()
+
+    def assert_refused(self, token):
+        assert self.refresh(token)['errors'][0]['message'] == 'Invalid refresh token'
+
+    def test_change_password_ends_other_sessions(self):
+        other_device = create_refresh_token(self.defaults['user']).get_token()
+        other_user = create_refresh_token(UserFactory()).get_token()
+        result = self.change_password(self.defaults['password'])
+        assert result['ok'] is True
+        self.assert_refused(other_device)
+        self.assert_live(other_user)
+
+    def test_change_password_keeps_this_session(self):
+        token = self.change_password(self.defaults['password'])['refreshToken']
+        refreshed = self.refresh(token)
+        assert 'errors' not in refreshed
+        assert refreshed['data']['refreshToken']['token']
+
+    def test_change_password_with_wrong_old_password_keeps_sessions(self):
+        token = create_refresh_token(self.defaults['user']).get_token()
+        tokens = get_refresh_token_model().objects.count()
+        assert self.change_password('not-the-password') == {'ok': False, 'refreshToken': None}
+        self.assert_live(token)
+        assert get_refresh_token_model().objects.count() == tokens
+
+    def test_refused_new_password_keeps_sessions(self):
+        token = create_refresh_token(self.defaults['user']).get_token()
+        response = self.api_client.post_graphql(
+            self.CHANGE_PASSWORD, {'oldPassword': self.defaults['password'], 'newPassword': 'password1234'})
+        assert 'too common' in response.json()['errors'][0]['message']
+        self.assert_live(token)
+
+    def test_change_password_requires_login(self):
+        response = ApiClient(user=AnonymousUser()).post_graphql(
+            self.CHANGE_PASSWORD, {'oldPassword': '', 'newPassword': self.NEW_PASSWORD})
+        assert 'do not have permission' in response.json()['errors'][0]['message']
+
+    def test_saving_user_without_password_change_keeps_sessions(self):
+        user = self.defaults['user']
+        token = create_refresh_token(user).get_token()
+        user.first_name = 'Priya'
+        user.save()
+        User.objects.get(pk=user.pk).save()
+        self.assert_live(token)
+
+    def test_password_hash_upgrade_at_sign_in_keeps_sessions(self):
+        user = self.defaults['user']
+        token = create_refresh_token(user).get_token()
+        old_hash = PBKDF2PasswordHasher().encode(self.defaults['password'], 'saltsaltsaltsaltsaltsa', iterations=1000)
+        User.objects.filter(pk=user.pk).update(password=old_hash)
+        response = ApiClient(user=AnonymousUser()).post_graphql("""
+            mutation Login($username: String!, $password: String!) {
+                tokenAuth(username: $username, password: $password) { token }
+            }
+        """, {'username': user.username, 'password': self.defaults['password']})
+        assert get_graphql_content(response)['data']['tokenAuth']['token']
+        user.refresh_from_db()
+        assert user.password != old_hash
+        self.assert_live(token)
+
+    def test_setting_password_outside_graphql_ends_sessions(self):
+        user = User.objects.get(pk=self.defaults['user'].pk)
+        saves = {
+            'save': user.save,
+            'update_fields': lambda: user.save(update_fields=['password']),
+            'asave': lambda: async_to_sync(user.asave)(),
+        }
+        for name, save in saves.items():
+            with self.subTest(name):
+                token = create_refresh_token(user).get_token()
+                user.set_password(self.NEW_PASSWORD)
+                save()
+                self.assert_refused(token)
+
+    def test_sessions_end_when_the_new_password_is_stored(self):
+        user = User.objects.get(pk=self.defaults['user'].pk)
+        token = create_refresh_token(user).get_token()
+        user.set_password(self.NEW_PASSWORD)
+        user.save(update_fields=['first_name'])
+        self.assert_live(token)
+        user.save()
+        self.assert_refused(token)
+
+    def test_password_is_not_stored_if_sessions_cannot_be_ended(self):
+        user = User.objects.get(pk=self.defaults['user'].pk)
+        user.set_password(self.NEW_PASSWORD)
+        with mock.patch('photonix.accounts.models.revoke_refresh_tokens', side_effect=RuntimeError):
+            with pytest.raises(RuntimeError):
+                user.save()
+        assert User.objects.get(pk=user.pk).check_password(self.defaults['password'])
+
+        # Trying again still ends them
+        token = create_refresh_token(user).get_token()
+        user.save()
+        assert User.objects.get(pk=user.pk).check_password(self.NEW_PASSWORD)
+        self.assert_refused(token)
+
+    def test_switching_an_account_off_or_on_ends_sessions(self):
+        target = UserFactory()
+        token = create_refresh_token(target).get_token()
+        staff = ApiClient(user=UserFactory(is_staff=True))
+
+        def set_active(is_active):
+            get_graphql_content(staff.post_graphql("""
+                mutation SetActive($userId: ID!, $isActive: Boolean!) {
+                    adminSetUserActive(userId: $userId, isActive: $isActive) { ok }
+                }
+            """, {'userId': str(target.id), 'isActive': is_active}))
+
+        set_active(False)
+        assert get_refresh_token_model().objects.get(token=token).revoked
+        # A session left from when the account was switched off some other way
+        token = create_refresh_token(target).get_token()
+        set_active(True)
+        self.assert_refused(token)
+
+    def sign_in(self, client, password):
+        return client.post_graphql("""
+            mutation Login($username: String!, $password: String!) {
+                tokenAuth(username: $username, password: $password) { token refreshToken }
+            }
+        """, {'username': self.defaults['user'].username, 'password': password})
+
+    def test_sign_in_overtaken_by_an_account_change_is_refused(self):
+        def change_password(user):
+            user.set_password(self.NEW_PASSWORD)
+            user.save()
+
+        def deactivate(user):
+            User.objects.filter(pk=user.pk).update(is_active=False)
+
+        for change in (change_password, deactivate):
+            with self.subTest(change.__name__):
+                def authenticate_then_change(*args, **kwargs):
+                    user = authenticate(*args, **kwargs)
+                    change(User.objects.get(pk=user.pk))
+                    return user
+
+                before = get_refresh_token_model().objects.count()
+                client = ApiClient(user=AnonymousUser())
+                with mock.patch('graphql_jwt.decorators.authenticate', authenticate_then_change):
+                    response = self.sign_in(client, self.defaults['password'])
+                wrong_password = self.sign_in(ApiClient(user=AnonymousUser()), 'not-the-password')
+                assert response.json() == wrong_password.json()
+                assert response.json()['errors'][0]['message'] == 'Please enter valid credentials'
+                assert not client.cookies.get('JWT') and not client.cookies.get('JWT-refresh-token')
+                assert response.wsgi_request.user.is_anonymous
+                assert get_refresh_token_model().objects.count() == before
+
+    def test_password_change_overtaken_by_another_is_refused(self):
+        user = self.defaults['user']
+
+        def authenticate_then_change(*args, **kwargs):
+            authenticated = authenticate(*args, **kwargs)
+            other = User.objects.get(pk=user.pk)
+            other.set_password(self.NEW_PASSWORD)
+            other.save()
+            return authenticated
+
+        with mock.patch('photonix.accounts.schema.authenticate', authenticate_then_change):
+            result = self.change_password(self.defaults['password'], 'velvet-canyon-teapot')
+        assert result == {'ok': False, 'refreshToken': None}
+        assert User.objects.get(pk=user.pk).check_password(self.NEW_PASSWORD)
+
+    def test_password_is_not_changed_if_this_session_cannot_be_renewed(self):
+        with mock.patch('photonix.accounts.schema.create_refresh_token', side_effect=RuntimeError):
+            response = self.api_client.post_graphql(
+                self.CHANGE_PASSWORD,
+                {'oldPassword': self.defaults['password'], 'newPassword': self.NEW_PASSWORD})
+        assert response.json()['errors']
+        assert User.objects.get(pk=self.defaults['user'].pk).check_password(self.defaults['password'])
+
+    def test_hash_upgrade_does_not_overwrite_a_newer_password(self):
+        user = self.defaults['user']
+
+        def old_hash(password):
+            return PBKDF2PasswordHasher().encode(password, 'saltsaltsaltsaltsaltsa', iterations=1000)
+
+        stale = User.objects.get(pk=user.pk)
+        stale.password = old_hash(self.defaults['password'])
+        user.set_password(self.NEW_PASSWORD)
+        user.save()
+        stale.check_password(self.defaults['password'])
+        assert User.objects.get(pk=user.pk).password == user.password
+        assert stale.password != user.password
+
+        # Upgraded by another sign-in first: same password, so its hash is adopted
+        stale.password = old_hash(self.NEW_PASSWORD)
+        assert stale.check_password(self.NEW_PASSWORD)
+        assert stale.password == user.password
 
     def test_photo_rating_mutation(self):
         """Test photo rating mutation response."""

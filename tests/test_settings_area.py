@@ -8,12 +8,13 @@ from io import BytesIO
 from pathlib import Path
 
 from django.conf import settings
-from django.contrib.auth import authenticate
+from django.contrib.auth import SESSION_KEY, authenticate
 from django.contrib.auth.models import AnonymousUser
 from django.core.management import call_command
 from django.db import IntegrityError
 from django.db.models import QuerySet
 from django.utils import timezone
+from graphql_jwt.refresh_token.utils import get_refresh_token_model
 from PIL import Image
 import pytest
 
@@ -775,6 +776,172 @@ class TestDemoUserLock:
             }
         """, {'libraryId': str(demo_owner['library'].id)}))
         assert content['data']['updateColorEnabled']['ok'] is True
+
+
+# --- Saves that overlap another change to the same user ---
+
+SET_USER_ACTIVE = """
+    mutation SetActive($userId: ID!, $isActive: Boolean!) {
+        adminSetUserActive(userId: $userId, isActive: $isActive) { ok }
+    }
+"""
+
+# Mutation name: a check that it still stored its own change
+USER_SAVING_MUTATIONS = {
+    'updateProfile': lambda user: user.email == 'x@example.com' and user.first_name == 'X',
+    'setAvatar': lambda user: user.avatar_updated_at is not None,
+    'clearAvatar': lambda user: user.avatar_updated_at is None,
+    'createLibraryOnboarding': lambda user: user.has_created_library,
+    'PhotoImporting': lambda user: user.has_configured_importing,
+    'imageAnalysis': lambda user: user.has_configured_image_analysis,
+    'adminSetUserActive': lambda user: not user.is_active,
+}
+
+
+class TestOverlappingUserSaves:
+    def change_before_save(self, monkeypatch, **changes):
+        """Have another request store changes just before each save()."""
+        save = User.save
+
+        def changed_then_save(user, **kwargs):
+            User.objects.filter(pk=user.pk).update(**changes)
+            save(user, **kwargs)
+        monkeypatch.setattr(User, 'save', changed_then_save)
+
+    @pytest.mark.parametrize('name', list(USER_SAVING_MUTATIONS))
+    def test_new_password_survives(self, owner_membership, monkeypatch, name):
+        user = owner_membership.user
+        User.objects.filter(pk=user.pk).update(
+            has_created_library=False, has_configured_importing=False,
+            has_configured_image_analysis=False,
+            avatar_updated_at=timezone.now() if name == 'clearAvatar' else None)
+        if name == 'adminSetUserActive':
+            client = ApiClient(user=UserFactory(is_staff=True))
+            query, variables = SET_USER_ACTIVE, {'userId': str(user.pk), 'isActive': False}
+        else:
+            client = ApiClient(user=user)
+            query, variables = DEMO_LOCKED_MUTATIONS[name]
+            variables = variables({
+                'membership': owner_membership, 'library': owner_membership.library,
+                'path': owner_membership.library.paths.first()})
+        self.change_before_save(monkeypatch, password='newer-hash')
+        content = get_graphql_content(client.post_graphql(query, variables))
+        assert list(content['data'].values())[0]['ok'] is True
+        user.refresh_from_db()
+        assert user.password == 'newer-hash'
+        assert USER_SAVING_MUTATIONS[name](user)
+
+    def test_change_password_leaves_the_account_switched_off(self, db, monkeypatch):
+        user = user_with_password(GOOD_PASSWORD)
+        self.change_before_save(monkeypatch, is_active=False)
+        content = get_graphql_content(ApiClient(user=user).post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': GOOD_PASSWORD, 'newPassword': 'amber-meadow-bicycle'}))
+        assert content['data']['changePassword']['ok'] is True
+        user.refresh_from_db()
+        assert user.is_active is False
+        assert user.check_password('amber-meadow-bicycle')
+
+
+# --- Tokens after onboarding ---
+
+class TestAfterSignup:
+    NO_TOKENS = {'token': None, 'refreshToken': None}
+
+    def after_signup(self, client):
+        content = get_graphql_content(client.post_graphql('{ afterSignup { token refreshToken } }'))
+        return content['data']['afterSignup']
+
+    def assert_no_tokens(self, client):
+        before = get_refresh_token_model().objects.count()
+        assert self.after_signup(client) == self.NO_TOKENS
+        assert get_refresh_token_model().objects.count() == before
+
+    def onboarding_step(self, client, name, membership):
+        query, variables = DEMO_LOCKED_MUTATIONS[name]
+        details = {'membership': membership}
+        if membership.library_id:
+            details.update(library=membership.library, path=membership.library.paths.first())
+        content = get_graphql_content(client.post_graphql(query, variables(details)))
+        assert list(content['data'].values())[0]['ok'] is True
+
+    def session_client(self, user):
+        """A browser holding both an access token and the session createUser starts."""
+        client = ApiClient(user=user)
+        client.force_login(user, backend='graphql_jwt.backends.JSONWebTokenBackend')
+        return client
+
+    @pytest.mark.parametrize('demo', [False, True])
+    def test_onboarding_ends_with_working_tokens(self, db, monkeypatch, demo):
+        if demo:
+            UserFactory(username='demo')
+            monkeypatch.setattr('photonix.web.utils.demo_mode_enabled', lambda: True)
+            monkeypatch.setattr('photonix.accounts.schema.demo_mode_enabled', lambda: True)
+        client = ApiClient(user=AnonymousUser())
+        get_graphql_content(client.post_graphql(CREATE_USER, {
+            'username': NEW_USERNAME, 'password': GOOD_PASSWORD, 'password1': GOOD_PASSWORD}))
+        user = User.objects.get(username=NEW_USERNAME)
+        self.onboarding_step(client, 'createLibraryOnboarding', LibraryUser(user=user))
+        membership = LibraryUser.objects.get(user=user)
+        self.onboarding_step(client, 'PhotoImporting', membership)
+        self.assert_no_tokens(client)
+        self.onboarding_step(client, 'imageAnalysis', membership)
+
+        tokens = self.after_signup(client)
+        assert tokens['token']
+
+        # The tokens replace the session
+        self.assert_no_tokens(client)
+        profile = '{ profile { username } }'
+        errors = get_graphql_errors(client.post_graphql(profile))
+        assert errors['errors'][0]['message'] == 'Not logged in'
+
+        content = get_graphql_content(client.post_graphql(
+            profile, HTTP_AUTHORIZATION=f"JWT {tokens['token']}"))
+        assert content['data']['profile']['username'] == NEW_USERNAME
+        content = get_graphql_content(ApiClient(user=AnonymousUser()).post_graphql("""
+            mutation Refresh($token: String!) {
+                refreshToken(refreshToken: $token) { token payload }
+            }
+        """, {'token': tokens['refreshToken']}))
+        assert content['data']['refreshToken']['payload']['username'] == NEW_USERNAME
+
+    def test_access_token_alone_gets_no_tokens(self, db):
+        self.assert_no_tokens(ApiClient(user=UserFactory()))
+
+    def test_access_token_cannot_be_turned_into_a_session(self, owner_membership):
+        # Accounts made by create_admin_from_env sign in before this flag is set
+        user = owner_membership.user
+        user.has_configured_image_analysis = False
+        user.save()
+        client = ApiClient(user=user)
+        self.onboarding_step(client, 'imageAnalysis', owner_membership)
+        assert SESSION_KEY not in client.session
+        self.assert_no_tokens(client)
+
+    def test_changing_password_gives_an_access_token_no_session(self, db):
+        user = user_with_password(GOOD_PASSWORD)
+        client = ApiClient(user=user)
+        content = get_graphql_content(client.post_graphql(
+            CHANGE_PASSWORD, {'oldPassword': GOOD_PASSWORD, 'newPassword': 'amber-meadow-bicycle'}))
+        assert content['data']['changePassword']['ok'] is True
+        assert SESSION_KEY not in client.session
+        self.assert_no_tokens(client)
+
+    def test_session_from_before_a_password_change_gets_no_tokens(self, db):
+        user = user_with_password(GOOD_PASSWORD)
+        assert self.after_signup(self.session_client(user))['token']
+        client = self.session_client(user)
+        user.set_password('amber-meadow-bicycle')
+        user.save()
+        self.assert_no_tokens(client)
+
+    def test_session_of_deactivated_user_gets_no_tokens(self, db):
+        user = UserFactory()
+        assert self.after_signup(self.session_client(user))['token']
+        client = self.session_client(user)
+        user.is_active = False
+        user.save()
+        self.assert_no_tokens(client)
 
 
 # --- Password rules ---

@@ -3,11 +3,12 @@ import binascii
 import os
 from io import BytesIO
 
-from django.contrib.auth import get_user_model, authenticate, load_backend, login, update_session_auth_hash
+from django.contrib.auth import get_user, get_user_model, authenticate, load_backend, login, logout, update_session_auth_hash
 from django.contrib.auth.password_validation import validate_password
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
+from django.db import transaction
 from django.utils import timezone
 import graphene
 from graphene_django.types import DjangoObjectType
@@ -17,6 +18,7 @@ from graphql_jwt.shortcuts import create_refresh_token, get_token
 import graphql_jwt
 from PIL import Image, ImageOps
 
+from photonix.accounts.sessions import ObtainJSONWebToken, lock_sign_in, revoke_refresh_tokens
 from photonix.photos.models import Library, LibraryInvitation, LibraryPath, LibraryUser
 from photonix.photos.utils.demo import is_dev_environment
 from photonix.web.utils import demo_mode_enabled, demo_user_locked
@@ -212,10 +214,16 @@ class Query(graphene.ObjectType):
                 }
 
     def resolve_after_signup(self, info):
-        '''To login user from frontend after finish sigunp process.'''
-        user = info.context.user
-        if user.is_authenticated and user.has_configured_image_analysis:
-            return {'token': get_token(user), 'refresh_token': create_refresh_token(user)}
+        '''Exchange the session started by createUser for tokens once onboarding is finished.'''
+        # Only the Django session counts here, not info.context.user, which may
+        # come from an access token. get_user() also checks that the session is
+        # as recent as the password.
+        user = get_user(info.context)
+        if user.is_authenticated and user.is_active and user.has_configured_image_analysis:
+            tokens = {'token': get_token(user), 'refresh_token': create_refresh_token(user).get_token()}
+            # The tokens replace the session, which is only for the wizard.
+            logout(info.context)
+            return tokens
         return {'token': None, 'refresh_token': None}
 
 
@@ -225,17 +233,26 @@ class ChangePassword(graphene.Mutation):
         new_password = graphene.String(required=True)
 
     ok = graphene.Boolean()
+    refresh_token = graphene.String(
+        description='Replaces the refresh token this device was using. Null unless the password changed.')
 
     @staticmethod
+    @login_required
     def mutate(self, info, old_password, new_password):
         if demo_user_locked(info.context.user):
             raise GraphQLError('Password cannot be changed in demo mode!')
-        if authenticate(username=info.context.user.username, password=old_password):
+        authenticated = authenticate(username=info.context.user.username, password=old_password)
+        if authenticated:
             validate_new_password(new_password, info.context.user)
-            info.context.user.set_password(new_password)
-            info.context.user.save()
+            with transaction.atomic():
+                if not lock_sign_in(authenticated):
+                    return ChangePassword(ok=False)
+                info.context.user.set_password(new_password)
+                info.context.user.save(update_fields=['password'])
+                # Created after the save, which revokes every token that exists by then.
+                refresh_token = create_refresh_token(info.context.user).get_token()
             update_session_auth_hash(info.context, info.context.user)
-            return ChangePassword(ok=True)
+            return ChangePassword(ok=True, refresh_token=refresh_token)
         return ChangePassword(ok=False)
 
 
@@ -254,6 +271,9 @@ class UpdateProfile(graphene.Mutation):
         user = info.context.user
         if demo_user_locked(user):
             raise GraphQLError('Account cannot be changed in demo mode!')
+        # Only these columns are written, so that nothing changed by another
+        # request in the meantime is put back.
+        changed = []
         if email is not None:
             email = email.strip()
             if email:
@@ -264,11 +284,14 @@ class UpdateProfile(graphene.Mutation):
             # Informational only — there is no email infrastructure, so no
             # verification round-trip.
             user.email = email
+            changed.append('email')
         if first_name is not None:
             user.first_name = first_name.strip()
+            changed.append('first_name')
         if last_name is not None:
             user.last_name = last_name.strip()
-        user.save()
+            changed.append('last_name')
+        user.save(update_fields=changed)
         return UpdateProfile(ok=True, profile=user)
 
 
@@ -307,7 +330,7 @@ class SetAvatar(graphene.Mutation):
         path.parent.mkdir(parents=True, exist_ok=True)
         image.save(str(path), format='JPEG', quality=85)
         user.avatar_updated_at = timezone.now()
-        user.save()
+        user.save(update_fields=['avatar_updated_at'])
         return SetAvatar(ok=True, avatar_url=user.avatar_url)
 
 
@@ -322,7 +345,7 @@ class ClearAvatar(graphene.Mutation):
             raise GraphQLError('Account cannot be changed in demo mode!')
         user.avatar_path().unlink(missing_ok=True)
         user.avatar_updated_at = None
-        user.save()
+        user.save(update_fields=['avatar_updated_at'])
         return ClearAvatar(ok=True)
 
 
@@ -376,7 +399,10 @@ class AdminSetUserActive(graphene.Mutation):
         if not user:
             raise GraphQLError('User not found')
         user.is_active = is_active
-        user.save()
+        with transaction.atomic():
+            user.save(update_fields=['is_active'])
+            # When activating too: an account never comes back with old sessions
+            revoke_refresh_tokens(user)
         return AdminSetUserActive(ok=True, user=user)
 
 
@@ -412,7 +438,7 @@ class CreateUserViaInvitation(graphene.Mutation):
 
 
 class Mutation(graphene.ObjectType):
-    token_auth = graphql_jwt.ObtainJSONWebToken.Field()
+    token_auth = ObtainJSONWebToken.Field()
     verify_token = graphql_jwt.Verify.Field()
     refresh_token = graphql_jwt.Refresh.Field()
     revoke_token = graphql_jwt.Revoke.Field()

@@ -90,6 +90,43 @@ User.objects.filter(username='${ADMIN_USER.username}').update(is_staff=True)
     await changePassword('differentpassword1', SETTINGS_USER.password)
   })
 
+  test('changing the password signs out other devices but not this one', async ({
+    page,
+    browser,
+  }) => {
+    const newPassword = 'differentpassword1'
+    const otherContext = await browser.newContext()
+    try {
+      const otherPage = await otherContext.newPage()
+      await login(otherPage, SETTINGS_USER.username, SETTINGS_USER.password)
+      await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
+      await openSettings(page)
+
+      await page.getByTestId('old-password-input').fill(SETTINGS_USER.password)
+      await page.getByTestId('new-password-input').fill(newPassword)
+      await page.getByTestId('new-password-confirm-input').fill(newPassword)
+      await page.getByTestId('account-save').click()
+      await expect(page.getByTestId('account-success')).toHaveText(
+        'Password changed. Your other devices will be signed out within 15 minutes.',
+        { timeout: 10000 }
+      )
+
+      // A reload needs a token refresh, so it shows who still has a session
+      await otherPage.reload()
+      await expect(otherPage).toHaveURL(/\/login/, { timeout: 10000 })
+
+      await page.reload()
+      await expect(page.getByTestId('password-card')).toBeVisible({
+        timeout: 10000,
+      })
+      await expect(page).toHaveURL('/settings/account')
+    } finally {
+      await otherContext.close()
+      // Later tests sign in as the same user
+      setupTestUser(SETTINGS_USER.username, SETTINGS_USER.password)
+    }
+  })
+
   test('explains why a new password is refused', async ({ page }) => {
     await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
     await openSettings(page)

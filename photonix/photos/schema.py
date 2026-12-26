@@ -2,7 +2,7 @@ import os
 from datetime import timedelta
 
 from django.conf import settings
-from django.contrib.auth import get_user_model, load_backend, login
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db.models import Case, When, Value, IntegerField
 from django.utils import timezone
@@ -1433,7 +1433,7 @@ class CreateLibrary(graphene.Mutation):
                 s3_secret_key=input.s3_secret_key)
         if is_onboarding:
             user.has_created_library = True
-            user.save()
+            user.save(update_fields=['has_created_library'])
         LibraryUser.objects.create(
             library=library_obj, user=user, owner=True)
         return CreateLibrary(
@@ -1490,7 +1490,7 @@ class PhotoImporting(graphene.Mutation):
                 type="Im", backend_type="Lo",
                 path=input.import_path, delete_after_import=input.delete_after_import)
         user.has_configured_importing = True
-        user.save()
+        user.save(update_fields=['has_configured_importing'])
         return PhotoImporting(
             has_configured_importing=user.has_configured_importing,
             ok=True, user_id=user.id, library_id=input.library_id)
@@ -1532,23 +1532,10 @@ class ImageAnalysis(graphene.Mutation):
         library_obj.classification_clip_enabled = (
             bool(input.classification_clip_enabled))
         library_obj.save()
-        # Only auto-login as part of genuine first-run onboarding, i.e. when this
-        # user is completing image-analysis configuration for the very first time.
-        # Without this guard the mutation would grant a session for ANY user_id
-        # with no password on an already-configured instance (account takeover).
-        is_onboarding = not user.has_configured_image_analysis
+        # No login() here: createUser started the session, and a caller who
+        # signed in with a token must not be given one.
         user.has_configured_image_analysis = True
-        user.save()
-        if is_onboarding:
-            # For make user login automatically from backend.
-            if not hasattr(user, 'backend'):
-                for backend in settings.AUTHENTICATION_BACKENDS:
-                    if user == load_backend(backend).get_user(user.pk):
-                        user.backend = backend
-                        break
-            if hasattr(user, 'backend'):
-                login(info.context, user)
-        # Finish user login
+        user.save(update_fields=['has_configured_image_analysis'])
         return ImageAnalysis(
             has_configured_image_analysis=user.has_configured_image_analysis,
             ok=True, user_id=input.user_id)
