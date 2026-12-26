@@ -193,6 +193,14 @@ class PhotoFilter(django_filters.FilterSet):
     def customize(self, value):
         return value
 
+    def filter_queryset(self, queryset):
+        queryset = super().filter_queryset(queryset)
+        if not queryset.query.order_by:
+            # Stable order so that pages can't overlap when taken_at is equal
+            queryset = queryset.order_by('-taken_at', '-id')
+        # The photo_tags__* arguments join rows, one per matching tag
+        return queryset.distinct()
+
     def multi_filter_filter(self, queryset, name, value):
         if 'library_id:' not in value:
             raise GraphQLError('library_id not supplied!')
@@ -585,7 +593,7 @@ class Query(graphene.ObjectType):
             library=target_photo.library,
             thumbnailed_version__isnull=False,
             deleted=False
-        ).order_by('-taken_at')
+        ).order_by('-taken_at', '-id')
 
         # Restrict neighbours to the active search/filter context (same
         # semantics as the all_photos multi_filter). The target photo itself is
@@ -596,28 +604,26 @@ class Query(graphene.ObjectType):
                 v for v in multi_filter.split(' ')
                 if v != '' and v not in ['in', 'near', 'during', 'taken', 'on', 'of']
             ]
-            base_qs = filter_photos_queryset(filters, base_qs).order_by('-taken_at')
+            base_qs = filter_photos_queryset(filters, base_qs).order_by('-taken_at', '-id')
 
         # Get photos taken after (or at same time but different id) - these come BEFORE in the list
         # Since ordering is -taken_at, photos with later taken_at come first
         photos_before_qs = base_qs.filter(
             taken_at__gt=target_photo.taken_at
-        ).order_by('taken_at')[:count]  # Order ascending to get closest first
+        ).order_by('taken_at', 'id')[:count]  # Order ascending to get closest first
         photos_before = list(reversed(photos_before_qs))  # Reverse to get proper order
 
         # Get photos taken before (or at same time) - these come AFTER in the list
         photos_after_qs = base_qs.filter(
             taken_at__lt=target_photo.taken_at
-        ).order_by('-taken_at')[:count]
+        ).order_by('-taken_at', '-id')[:count]
         photos_after = list(photos_after_qs)
 
         # Handle photos with same taken_at as target
         same_time_photos = list(base_qs.filter(taken_at=target_photo.taken_at).exclude(id=photo_id))
-        for p in same_time_photos:
-            if str(p.id) < str(photo_id):
-                photos_after.insert(0, p)
-            else:
-                photos_before.append(p)
+        # Same order as the grid: id descending
+        photos_before += [p for p in same_time_photos if str(p.id) > str(photo_id)]
+        photos_after = [p for p in same_time_photos if str(p.id) < str(photo_id)] + photos_after
 
         # Combine: before + target + after
         all_photos = photos_before + [target_photo] + photos_after
