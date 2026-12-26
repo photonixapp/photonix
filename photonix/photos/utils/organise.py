@@ -100,12 +100,17 @@ def is_importable(path):
             and not blacklisted_type(os.path.basename(path)))
 
 
-def importable_files(directory):
-    """The files under directory that a rescan would try to record."""
+def importable_files(directory, rejected=None):
+    """The files under directory that a rescan would try to record. Those of a
+    blacklisted type are added to rejected, if it's given."""
     for r, d, f in os.walk(directory):
+        if SYNOLOGY_THUMBNAILS_DIR_NAME in r:
+            continue
         for fn in sorted(f):
             if is_importable(os.path.join(r, fn)):
                 yield os.path.join(r, fn)
+            elif rejected is not None:
+                rejected.append(os.path.join(r, fn))
 
 
 def import_photos_from_dir(orig, library, move=False):
@@ -176,25 +181,18 @@ def import_photos_in_place(library_path, quiet=True):
     orig = library_path.path
     imported = 0
     already_imported = 0
-    were_bad = 0
+    rejected = []  # Blacklisted types
 
-    for r, d, f in os.walk(orig):
-        if SYNOLOGY_THUMBNAILS_DIR_NAME in r:
-            continue
-        for fn in sorted(f):
-            filepath = os.path.join(r, fn)
-            if blacklisted_type(fn):
-                # Blacklisted type
-                were_bad += 1
-            else:
-                result = record_photo(filepath, library_path.library)
-                if result == 'SKIPPED':
-                    already_imported += 1
-                elif result:
-                    imported += 1
-                    if not quiet:
-                        print('IMPORTED  {}'.format(filepath))
+    for filepath in importable_files(orig, rejected):
+        result = record_photo(filepath, library_path.library)
+        if result == 'SKIPPED':
+            already_imported += 1
+        elif result:
+            imported += 1
+            if not quiet:
+                print('IMPORTED  {}'.format(filepath))
 
+    were_bad = len(rejected)
     if imported or already_imported:
         print('\n{} PHOTOS IMPORTED\n{} ALREADY IMPORTED\n{} WERE BAD'.format(imported, already_imported, were_bad))
 

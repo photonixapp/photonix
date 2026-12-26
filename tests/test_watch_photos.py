@@ -8,8 +8,10 @@ import asyncio
 import os
 import shutil
 import subprocess
+import threading
 import time
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,17 +20,20 @@ from asgiref.sync import async_to_sync, sync_to_async
 from asyncinotify import Inotify, Mask
 from django.db import OperationalError
 from django.utils import timezone
+from redis.exceptions import RedisError
+from redis_lock import Lock
 
 from photonix.photos.management.commands import watch_photos
 from photonix.photos.management.commands.watch_photos import Watcher
 from photonix.photos.models import LibraryPath, Photo, PhotoFile, PhotoTag, Tag, Task
 from photonix.photos.utils import db
 from photonix.photos.utils.classification import process_classify_images_tasks
-from photonix.photos.utils.organise import rescan_photo_libraries
+from photonix.photos.utils.organise import import_photos_in_place, rescan_photo_libraries
+from photonix.photos.utils.redis import redis_connection
 from photonix.photos.utils.raw import ensure_raw_processing_tasks
 from photonix.photos.utils.thumbnails import get_thumbnail, process_generate_thumbnails_tasks
 
-from .factories import LibraryFactory
+from .factories import LibraryFactory, LibraryUserFactory, UserFactory
 
 
 SNOW = Path(__file__).parent / 'photos' / 'snow.jpg'
@@ -44,10 +49,15 @@ def add_photos(folder, *names):
     return [str(folder / name) for name in names]
 
 
-def make_library(path, watch=True):
+def make_library(path, watch=True, **owner):
+    library = LibraryFactory()
+    LibraryUserFactory(library=library, user=UserFactory(**owner))
     return LibraryPath.objects.create(
-        library=LibraryFactory(), type='St', backend_type='Lo',
+        library=library, type='St', backend_type='Lo',
         path=str(path), watch_for_changes=watch)
+
+
+make_library_async = sync_to_async(make_library)
 
 
 def recorded():
@@ -74,7 +84,8 @@ def run_watcher(scenario):
             try:
                 expected = await sync_to_async(
                     lambda: LibraryPath.objects.filter(watch_for_changes=True).count())()
-                await wait_for(lambda: len(watcher.watching_libraries) >= expected)
+                await wait_for(lambda: watcher.known_paths is not None
+                               and len(watcher.watching_libraries) >= expected)
                 await scenario(watcher)
                 assert not task.done(), 'The watcher stopped'
             finally:
@@ -887,3 +898,388 @@ def test_edit_that_joins_another_photo_takes_the_users_data_along(tmp_path, othe
     assert joined.id == first.id
     assert joined.star_rating == (other_rating or 5)
     assert PhotoTag.objects.get(tag__name='Holiday').photo_id == first.id
+
+
+async def polls(watcher, count=4):
+    """Waits for the watcher to have checked the libraries again."""
+    seen = 0
+    check = watcher.check_libraries_once
+
+    async def counted():
+        nonlocal seen
+        await check()
+        seen += 1
+
+    watcher.check_libraries_once = counted
+    try:
+        await wait_for(lambda: seen >= count)
+    finally:
+        watcher.check_libraries_once = check
+
+
+@pytest.mark.parametrize('watch', [True, False])
+def test_library_added_while_running_imports_what_is_there(root, watch):
+    async def scenario(watcher):
+        paths = add_photos(root, 'a.jpg') + add_photos(root / 'Trips' / 'sea', 'b.jpg')
+        add_photos(root / '@eaDir', 'thumbnail.jpg')
+        await make_library_async(root, watch=watch)
+        await wait_for_paths(paths)
+        await wait_for(lambda: not watcher.unfinished_imports)
+        assert await sync_to_async(recorded)() == set(paths)
+
+    run_watcher(scenario)
+
+
+def test_folders_present_at_start_are_left_to_the_rescan(root):
+    make_library(root)
+    add_photos(root, 'a.jpg')
+
+    async def scenario(watcher):
+        await polls(watcher)
+        assert not watcher.unfinished_imports
+
+    run_watcher(scenario)
+    assert not PhotoFile.objects.exists()
+
+
+@pytest.mark.parametrize('watch', [True, False])
+def test_changed_path_imports_the_new_folder(tmp_path, watch):
+    first, second, third = tmp_path / 'first', tmp_path / 'second', tmp_path / 'third'
+    old = add_photos(first / 'sub', 'old.jpg')
+    there = add_photos(second, 'there.jpg')
+    also_there = add_photos(third, 'also_there.jpg')
+    library_path = make_library(first, watch=watch)
+
+    async def change_path(path):
+        library_path.path = str(path)
+        await sync_to_async(library_path.save)()
+
+    async def scenario(watcher):
+        await change_path(second)
+        await wait_for_paths(there)
+        # A second change still works, and only the current folder is watched
+        await change_path(third)
+        await wait_for_paths(also_there)
+        await polls(watcher)
+        assert {w.path for w in watcher.watches.values()} == ({third} if watch else set())
+        assert set(watcher.watching_libraries) == ({str(third)} if watch else set())
+
+    run_watcher(scenario)
+    assert not set(old) & recorded()
+
+
+def test_watch_switched_off_and_on_again(root):
+    library_path = make_library(root)
+    (root / 'sub').mkdir()
+
+    async def switch(watch):
+        library_path.watch_for_changes = watch
+        await sync_to_async(library_path.save)()
+
+    async def scenario(watcher):
+        for _ in range(2):
+            await switch(False)
+            await wait_for(lambda: not watcher.watching_libraries and not watcher.watches)
+            await polls(watcher)
+            await switch(True)
+            await wait_for(lambda: len(watcher.watches) == 2)
+        await wait_for_paths(add_photos(root / 'sub', 'a.jpg'))
+
+    run_watcher(scenario)
+
+
+def test_folder_that_appears_after_its_library(root):
+    async def scenario(watcher):
+        await make_library_async(root / 'later', watch=False)
+        await polls(watcher)
+        # Moved in complete, as nothing is watching it
+        add_photos(root / 'staging', 'a.jpg')
+        (root / 'staging').rename(root / 'later')
+        await wait_for_paths([str(root / 'later' / 'a.jpg')])
+
+    run_watcher(scenario)
+
+
+def test_import_waits_for_the_setup_wizard_to_finish(root):
+    paths = add_photos(root, 'a.jpg')
+
+    async def scenario(watcher):
+        library_path = await make_library_async(
+            root, has_created_library=True, has_configured_image_analysis=False)
+        await polls(watcher)
+        assert not watcher.unfinished_imports
+        assert not await sync_to_async(recorded)()
+        user = await sync_to_async(lambda: library_path.library.users.get().user)()
+        user.has_configured_image_analysis = True
+        await sync_to_async(user.save)()
+        await wait_for_paths(paths)
+
+    run_watcher(scenario)
+
+
+def test_import_waits_for_a_rescan_to_finish(root):
+    paths = add_photos(root, 'a.jpg')
+    rescan = Lock(redis_connection, 'rescan_photos')
+
+    async def scenario(watcher):
+        rescan.acquire()
+        try:
+            await make_library_async(root, watch=False)
+            await polls(watcher)
+            await asyncio.sleep(0.5)  # Nothing to wait on when nothing happens
+            assert not await sync_to_async(recorded)()
+        finally:
+            rescan.release()
+        await wait_for_paths(paths)
+        await wait_for(lambda: not watcher.unfinished_imports)
+
+    run_watcher(scenario)
+    # And the lock is handed back
+    assert rescan.acquire(blocking=False)
+    rescan.release()
+
+
+def test_bad_file_does_not_end_a_library_import(root, monkeypatch):
+    record_photo = watch_photos.record_photo
+
+    def record_or_raise(path, *args):
+        if path.endswith('b.jpg'):
+            raise ValueError('Unreadable metadata')
+        return record_photo(path, *args)
+
+    monkeypatch.setattr(watch_photos, 'record_photo', record_or_raise)
+    good = add_photos(root, 'a.jpg', 'b.jpg', 'c.jpg')
+
+    async def scenario(watcher):
+        await make_library_async(root, watch=False)
+        await wait_for_paths([good[0], good[2]])
+
+    run_watcher(scenario)
+
+
+@pytest.mark.parametrize('change', ['delete', 'repoint'])
+def test_library_changed_in_the_middle_of_its_import(tmp_path, change):
+    big, other = tmp_path / 'big', tmp_path / 'other'
+    paths = add_photos(big, *[f'{n:02}.jpg' for n in range(20)])
+    there = add_photos(other, 'there.jpg')
+
+    async def scenario(watcher):
+        library_path = await make_library_async(big, watch=False)
+        await wait_for(lambda: PhotoFile.objects.exists())
+        if change == 'delete':
+            await sync_to_async(library_path.library.delete)()
+        else:
+            library_path.path = str(other)
+            await sync_to_async(library_path.save)()
+            await wait_for_paths(there)
+        await wait_for(lambda: not watcher.unfinished_imports)
+
+    run_watcher(scenario)
+    assert len(recorded() & set(paths)) < len(paths)
+
+
+def test_folder_missing_at_start_is_imported_when_it_appears(root, tmp_path):
+    make_library(root / 'mount', watch=False)
+
+    async def scenario(watcher):
+        add_photos(tmp_path / 'share', 'a.jpg')
+        (tmp_path / 'share').rename(root / 'mount')
+        await wait_for_paths([str(root / 'mount' / 'a.jpg')])
+
+    run_watcher(scenario)
+
+
+def test_failed_library_import_is_tried_again_once(root, monkeypatch):
+    record_photo = watch_photos.record_photo
+    calls = []
+
+    def fail_first(path, *args):
+        calls.append(os.path.basename(path))
+        if len(calls) == 1:
+            raise OperationalError('server closed the connection unexpectedly')
+        time.sleep(0.2)  # Several polls go by during the retry
+        return record_photo(path, *args)
+
+    monkeypatch.setattr(watch_photos, 'record_photo', fail_first)
+    paths = add_photos(root, 'a.jpg', 'b.jpg')
+
+    async def scenario(watcher):
+        await make_library_async(root, watch=False)
+        await wait_for_paths(paths)
+        await wait_for(lambda: not watcher.unfinished_imports)
+        await polls(watcher)
+
+    run_watcher(scenario)
+    assert calls == ['a.jpg', 'a.jpg', 'b.jpg']
+
+
+def test_library_that_cannot_be_watched_is_tried_again(root, monkeypatch):
+    add_watch = Inotify.add_watch
+    refusing = True
+
+    def refuse(self, path, mask):
+        if refusing:
+            raise OSError(28, 'No space left on device')
+        return add_watch(self, path, mask)
+
+    monkeypatch.setattr(Inotify, 'add_watch', refuse)
+
+    async def scenario(watcher):
+        nonlocal refusing
+        await make_library_async(root)
+        await polls(watcher)
+        assert not watcher.watching_libraries
+        refusing = False
+        await wait_for(lambda: watcher.watching_libraries)
+        await wait_for_paths(add_photos(root, 'a.jpg'))
+
+    run_watcher(scenario)
+
+
+def test_waiting_for_a_rescan_logs_no_warnings(root, caplog):
+    add_photos(root, 'a.jpg')
+    rescan = Lock(redis_connection, 'rescan_photos')
+
+    async def scenario(watcher):
+        rescan.acquire()
+        try:
+            await make_library_async(root, watch=False)
+            await polls(watcher)
+        finally:
+            rescan.release()
+        await wait_for_paths([str(root / 'a.jpg')])
+
+    run_watcher(scenario)
+    assert not [r for r in caplog.records if r.levelname == 'WARNING']
+
+
+def test_import_in_place_counts(root, capsys):
+    add_photos(root / '@eaDir', 'thumbnail.jpg')
+    add_photos(root, 'a.jpg', 'video.mov')
+    library_path = make_library(root)
+
+    import_photos_in_place(library_path)
+    import_photos_in_place(library_path)
+
+    out = capsys.readouterr().out
+    assert '1 PHOTOS IMPORTED\n0 ALREADY IMPORTED\n1 WERE BAD' in out
+    assert '0 PHOTOS IMPORTED\n1 ALREADY IMPORTED\n1 WERE BAD' in out
+
+
+def test_old_database_connections_are_dropped_around_queries(root, monkeypatch):
+    events = []
+    record_photo = watch_photos.record_photo
+
+    def record(path, *args):
+        events.append(('record', threading.get_ident()))
+        return record_photo(path, *args)
+
+    monkeypatch.setattr(watch_photos, 'record_photo', record)
+    monkeypatch.setattr(watch_photos, 'close_old_connections',
+                        lambda: events.append(('close', threading.get_ident())))
+    make_library(root)
+
+    async def scenario(watcher):
+        await wait_for_paths(add_photos(root, 'a.jpg'))
+
+    run_watcher(scenario)
+    at = [name for name, _ in events].index('record')
+    # On the thread that runs the query, before and after it
+    assert events[at - 1] == events[at + 1] == ('close', events[at][1])
+
+
+@pytest.mark.parametrize('job', ['new_folder', 'relist'])
+def test_outage_loses_none_of_the_folder_being_imported(root, monkeypatch, job):
+    make_library(root)
+    record_photo = watch_photos.record_photo
+    failures = [OperationalError('server closed the connection'), RedisError('gone')]
+
+    def record(path, *args):
+        if str(path).endswith('b.jpg') and failures:
+            raise failures.pop()
+        return record_photo(path, *args)
+
+    monkeypatch.setattr(watch_photos, 'record_photo', record)
+
+    async def scenario(watcher):
+        if job == 'new_folder':
+            paths = add_photos(root / 'new', 'a.jpg', 'b.jpg', 'c.jpg')
+        else:
+            paths = add_photos(root, 'a.jpg', 'b.jpg', 'c.jpg')
+            watcher.queue_import(partial(watcher.relist_library, str(root), library_id))
+        await wait_for_paths(paths)
+
+    library_id = LibraryPath.objects.get().library_id
+    if job == 'relist':
+        # Only the relist, not the events for the new files, may record them
+        async def ignore(event):
+            pass
+        monkeypatch.setattr(Watcher, 'handle_inotify_event', lambda self, event: ignore(event))
+
+    run_watcher(scenario)
+    assert not failures
+
+
+def test_a_file_that_keeps_failing_does_not_hold_up_the_rest(root, monkeypatch):
+    make_library(root)
+    monkeypatch.setattr(watch_photos, 'IMPORT_ATTEMPTS', 3)
+    record_photo = watch_photos.record_photo
+    attempts = []
+
+    def record(path, *args):
+        if str(path).endswith('a.jpg'):
+            attempts.append(path)
+            raise OperationalError('index row size exceeds maximum')
+        return record_photo(path, *args)
+
+    monkeypatch.setattr(watch_photos, 'record_photo', record)
+
+    async def scenario(watcher):
+        add_photos(root / 'new', 'a.jpg', 'b.jpg')
+        await wait_for_paths([str(root / 'new' / 'b.jpg')])
+
+    run_watcher(scenario)
+    assert len(attempts) >= 3
+
+
+def test_new_folders_are_imported_while_a_rescan_runs(root, tmp_path):
+    make_library(root)
+    rescan = Lock(redis_connection, 'rescan_photos')
+    other = tmp_path / 'other'
+    there = add_photos(other, 'there.jpg')
+
+    async def scenario(watcher):
+        rescan.acquire()
+        try:
+            await make_library_async(other, watch=False)
+            await polls(watcher)
+            await wait_for_paths(add_photos(root / 'new', 'a.jpg'))
+            assert not set(there) & await sync_to_async(recorded)()
+        finally:
+            rescan.release()
+        await wait_for_paths(there)
+
+    run_watcher(scenario)
+
+
+def test_rescan_lock_is_not_held_while_the_import_is_queued(root, tmp_path, monkeypatch):
+    make_library(root)
+    other = tmp_path / 'other'
+    there = add_photos(other, 'there.jpg')
+    record_photo = watch_photos.record_photo
+
+    def slow_record(path, *args):
+        time.sleep(0.1)
+        return record_photo(path, *args)
+
+    monkeypatch.setattr(watch_photos, 'record_photo', slow_record)
+
+    async def scenario(watcher):
+        paths = add_photos(root / 'new', *[f'{n}.jpg' for n in range(10)])
+        await wait_for(lambda: watcher.unfinished_imports)
+        await make_library_async(other, watch=False)
+        await wait_for(lambda: watcher.importing)
+        assert not Lock(redis_connection, 'rescan_photos').locked()
+        await wait_for_paths(paths + there)
+
+    run_watcher(scenario)
