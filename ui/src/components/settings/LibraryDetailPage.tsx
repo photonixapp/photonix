@@ -59,9 +59,9 @@ const CLASSIFIERS = [
   },
   {
     key: 'classificationClipEnabled' as const,
-    label: 'Semantic Search (CLIP)',
+    label: 'Search by description',
     description:
-      'Search photos by describing them in natural language. Downloads a ~340 MB model.',
+      'Find photos by describing them, such as “a dog on a beach”. Downloads a ~340 MB model.',
   },
 ]
 
@@ -445,7 +445,7 @@ function MembersCard({
 
   const [addUsername, setAddUsername] = useState('')
   const [createdInviteUrl, setCreatedInviteUrl] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null)
 
   const members = data?.libraryUsers ?? []
 
@@ -491,7 +491,7 @@ function MembersCard({
       const url = result.data?.createLibraryInvitation.invitation.url
       if (url) {
         setCreatedInviteUrl(`${window.location.origin}${url}`)
-        setCopied(false)
+        setCopiedUrl(null)
       }
       refetchInvitations()
     } catch (err) {
@@ -499,19 +499,23 @@ function MembersCard({
     }
   }
 
-  const onCopyInvite = async () => {
-    if (!createdInviteUrl) return
+  const onCopyInvite = async (url: string) => {
     try {
-      await navigator.clipboard.writeText(createdInviteUrl)
-      setCopied(true)
+      await navigator.clipboard.writeText(url)
+      setCopiedUrl(url)
     } catch {
+      // No clipboard over plain HTTP: show the link so it can be selected
+      setCreatedInviteUrl(url)
       addToast("Couldn't copy — select the link text and copy manually")
     }
   }
 
-  const onRevoke = async (invitationId: string) => {
+  const onRevoke = async (invitationId: string, url: string) => {
+    if (!window.confirm('Revoke this invitation? Its link will stop working.'))
+      return
     try {
       await revokeInvitation({ variables: { invitationId } })
+      if (createdInviteUrl?.endsWith(url)) setCreatedInviteUrl(null)
       refetchInvitations()
     } catch (err) {
       addToast(err instanceof Error ? err.message : "Couldn't revoke invitation")
@@ -648,10 +652,11 @@ function MembersCard({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={onCopyInvite}
+                  onClick={() => onCopyInvite(createdInviteUrl)}
+                  aria-label="Copy invite link"
                   data-testid="invite-link-copy"
                 >
-                  {copied ? (
+                  {copiedUrl === createdInviteUrl ? (
                     <Check className="w-4 h-4 text-green-400" />
                   ) : (
                     <Copy className="w-4 h-4" />
@@ -672,7 +677,22 @@ function MembersCard({
                       {new Date(invitation.expiresAt).toLocaleDateString()}
                     </span>
                     <button
-                      onClick={() => onRevoke(invitation.id)}
+                      onClick={() =>
+                        onCopyInvite(`${window.location.origin}${invitation.url}`)
+                      }
+                      className="cursor-pointer rounded p-1 text-neutral-500 hover:bg-white/10 hover:text-neutral-200"
+                      aria-label="Copy invite link"
+                      data-testid={`copy-invite-${invitation.id}`}
+                    >
+                      {copiedUrl ===
+                      `${window.location.origin}${invitation.url}` ? (
+                        <Check className="w-3.5 h-3.5 text-green-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      onClick={() => onRevoke(invitation.id, invitation.url)}
                       className="cursor-pointer rounded p-1 text-neutral-500 hover:bg-white/10 hover:text-red-300"
                       aria-label="Revoke invitation"
                       data-testid={`revoke-invite-${invitation.id}`}

@@ -140,6 +140,7 @@ class Query(graphene.ObjectType):
     environment = graphene.Field(Environment)
     after_signup = graphene.Field(AfterSignup)
     all_users = graphene.List(UserType)
+    app_version = graphene.String()
 
     def resolve_profile(self, info):
         user = info.context.user
@@ -152,6 +153,14 @@ class Query(graphene.ObjectType):
         if not info.context.user.is_staff:
             raise GraphQLError('Not authorized')
         return User.objects.order_by('date_joined')
+
+    @login_required
+    def resolve_app_version(self, info):
+        # Set at image build time (see docker/Dockerfile.prd). Deliberately not
+        # part of `environment`, which anyone can read.
+        version = os.environ.get('PHOTONIX_VERSION') or 'development'
+        commit = os.environ.get('PHOTONIX_COMMIT', '')[:7]
+        return f'{version} ({commit})' if commit else version
 
     def resolve_environment(self, info):
         user = User.objects.first()

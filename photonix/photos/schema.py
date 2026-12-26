@@ -1229,7 +1229,10 @@ class AddLibraryUser(graphene.Mutation):
         target = User.objects.filter(username=username.strip(), is_active=True).first()
         if not target:
             raise GraphQLError('Unable to add that user to the library')
-        LibraryUser.objects.get_or_create(library=library, user=target, defaults={'owner': False})
+        _, created = LibraryUser.objects.get_or_create(
+            library=library, user=target, defaults={'owner': False})
+        if not created:
+            raise GraphQLError(f'{target.username} is already a member of this library')
         return AddLibraryUser(ok=True)
 
 
@@ -1805,6 +1808,7 @@ class RemovePhotosFromAlbum(graphene.Mutation):
         album_id  = graphene.String()
 
     ok = graphene.Boolean()
+    album_empty = graphene.Boolean()
 
     @staticmethod
     @login_required
@@ -1814,7 +1818,9 @@ class RemovePhotosFromAlbum(graphene.Mutation):
             for photo_id in photo_ids.split(','):
                 photo_tag = PhotoTag.objects.for_user(info.context.user).get(photo__id=photo_id,tag__id=album_id)
                 photo_tag.delete()
-            return RemovePhotosFromAlbum(ok=True)
+            return RemovePhotosFromAlbum(
+                ok=True,
+                album_empty=not PhotoTag.objects.filter(tag_id=album_id).exists())
         except Exception as e:
             raise GraphQLError("Something Went wrong!")
 

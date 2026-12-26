@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { useMutation, useQuery } from '@apollo/client/react'
 import { useForm } from '@tanstack/react-form'
 import { z } from 'zod'
+import { useBlocker } from '@tanstack/react-router'
 import { Button, Input, PasswordInput } from '../ui'
 import { Avatar } from '../ui/Avatar'
 import { SettingsCard } from './SettingsCard'
@@ -77,6 +78,13 @@ function ProfileCard({
     refetchQueries: ['Profile'],
   })
 
+  // What the last save returned, which holds even if the refetch fails
+  const lastSaved = useRef<{
+    email: string | null
+    firstName: string | null
+    lastName: string | null
+  } | null>(null)
+
   const pickAvatar = () => fileInputRef.current?.click()
 
   const onAvatarFile = async (file: File | undefined) => {
@@ -119,18 +127,41 @@ function ProfileCard({
     onSubmit: async ({ value }) => {
       setSaved(false)
       try {
-        await updateProfile({
+        const result = await updateProfile({
           variables: {
             email: value.email,
             firstName: value.firstName,
             lastName: value.lastName,
           },
         })
+        lastSaved.current = result.data?.updateProfile.profile ?? null
         setSaved(true)
       } catch (err) {
         addToast(err instanceof Error ? err.message : "Couldn't save profile")
       }
     },
+  })
+
+  // The server trims these, so surrounding space alone isn't a change
+  const isDirty = () => {
+    if (saving) return false
+    const { email, firstName, lastName } = form.state.values
+    const saved = lastSaved.current ?? profile
+    return (
+      email.trim() !== (saved.email ?? '') ||
+      firstName.trim() !== (saved.firstName ?? '') ||
+      lastName.trim() !== (saved.lastName ?? '')
+    )
+  }
+
+  useBlocker({
+    shouldBlockFn: ({ current, next }) =>
+      next.pathname !== current.pathname &&
+      // An expired session has to be able to reach the login page
+      next.pathname !== '/login' &&
+      isDirty() &&
+      !window.confirm('Leave without saving your profile changes?'),
+    enableBeforeUnload: isDirty,
   })
 
   return (

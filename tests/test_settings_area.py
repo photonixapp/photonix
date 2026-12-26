@@ -15,7 +15,8 @@ from PIL import Image
 import pytest
 
 from photonix.accounts.models import User
-from photonix.photos.models import Library, LibraryInvitation, LibraryPath, LibraryUser
+from photonix.photos.models import (
+    Library, LibraryInvitation, LibraryPath, LibraryUser, Photo, PhotoTag, Tag)
 from .conftest import ApiClient
 from .factories import LibraryUserFactory, UserFactory
 from .utils import get_graphql_content
@@ -772,3 +773,60 @@ class TestDemoUserLock:
             }
         """, {'libraryId': str(demo_owner['library'].id)}))
         assert content['data']['updateColorEnabled']['ok'] is True
+
+
+# Interface fixes from user testing
+
+ADD_LIBRARY_USER = """
+    mutation Add($libraryId: ID!, $username: String!) {
+        addLibraryUser(libraryId: $libraryId, username: $username) { ok }
+    }
+"""
+
+APP_VERSION = '{ appVersion }'
+
+
+def test_adding_an_existing_member_is_refused(owner_membership, member_membership, owner_client):
+    for membership in (owner_membership, member_membership):
+        response = owner_client.post_graphql(ADD_LIBRARY_USER, {
+            'libraryId': str(owner_membership.library.id),
+            'username': membership.user.username})
+        message = get_graphql_errors(response)['errors'][0]['message']
+        assert message == f'{membership.user.username} is already a member of this library'
+    # Ownership is left as it was
+    assert LibraryUser.objects.get(pk=owner_membership.pk).owner is True
+    assert LibraryUser.objects.get(pk=member_membership.pk).owner is False
+
+
+def test_removing_from_album_reports_when_it_is_empty(owner_membership, owner_client):
+    library = owner_membership.library
+    album = Tag.objects.create(library=library, name='Holiday', type='A', source='H')
+    photos = [Photo.objects.create(library=library) for _ in range(2)]
+    for photo in photos:
+        PhotoTag.objects.create(photo=photo, tag=album, source='H', confidence=1)
+
+    for photo, expected in zip(photos, (False, True)):
+        response = owner_client.post_graphql("""
+            mutation Remove($photoIds: String!, $albumId: String!) {
+                removePhotosFromAlbum(photoIds: $photoIds, albumId: $albumId) { ok albumEmpty }
+            }
+        """, {'photoIds': str(photo.id), 'albumId': str(album.id)})
+        result = get_graphql_content(response)['data']['removePhotosFromAlbum']
+        assert result == {'ok': True, 'albumEmpty': expected}
+
+
+@pytest.mark.parametrize('version, commit, shown', [
+    ('', '', 'development'),
+    ('1.2.3', '0123456789abcdef', '1.2.3 (0123456)'),
+    ('edge', 'fedcba9876543210', 'edge (fedcba9)'),
+])
+def test_app_version(owner_client, monkeypatch, version, commit, shown):
+    monkeypatch.setenv('PHOTONIX_VERSION', version)
+    monkeypatch.setenv('PHOTONIX_COMMIT', commit)
+    response = owner_client.post_graphql(APP_VERSION)
+    assert get_graphql_content(response)['data']['appVersion'] == shown
+
+
+def test_app_version_needs_sign_in(anonymous_client):
+    content = get_graphql_errors(anonymous_client.post_graphql(APP_VERSION))
+    assert content['data']['appVersion'] is None

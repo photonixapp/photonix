@@ -35,8 +35,8 @@ export function AlbumGrid() {
         className="flex-grow overflow-auto p-10 pb-24 text-neutral-400"
         data-testid="albums-empty"
       >
-        No albums yet. Select photos on the Timeline and use “+ Album” to create
-        one.
+        No albums yet. Select photos on the Timeline and use “Add to album” to
+        create one.
       </main>
     )
   }
