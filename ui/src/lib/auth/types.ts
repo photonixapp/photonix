@@ -55,6 +55,8 @@ export interface Environment {
   demo: boolean
   sampleData: boolean
   analysisDisabled: boolean
+  mapTilesUrl: string
+  mapTilesAttribution: string
 }
 
 export interface EnvironmentResponse {

@@ -90,6 +90,15 @@ Do not run `classification_processor` (low-memory mode) alongside the per-classi
 | `CLASSIFIER_IDLE_TIMEOUT` | 300 | Seconds a model sits unused before it is unloaded. |
 | `CLASSIFIER_MEMORY_BUFFER_MB` | 500 | Free memory that must remain after a model is loaded; a task waits if loading would breach it. |
 
+## Map background
+
+The map draws the dark style from [OpenFreeMap](https://openfreemap.org), which needs no API key. Browsers fetch it directly, so they need internet access to the provider. To use another provider, set:
+
+| Environment variable | Default | Effect |
+|---|---|---|
+| `MAP_TILES_URL` | OpenFreeMap dark style | A URL containing `{z}` is used as a raster tile template, e.g. `https://tiles.example.com/{z}/{x}/{y}.png`; `{s}` and `{r}` also work, no other placeholders do. Anything else is loaded as a [MapLibre style](https://maplibre.org/maplibre-style-spec/) URL. Anyone who can reach the site can read this URL, including any key in it, without signing in. |
+| `MAP_TILES_ATTRIBUTION` | Depends on `MAP_TILES_URL` | Credit shown on the map; plain text and links. If unset: OpenFreeMap's credit for the default, the style's own credit for another style, OpenStreetMap contributors for raster tiles. |
+
 ## Upgrading
 
 If you are using the pre-built Docker image you can use kill, pull and bring back up using the following:

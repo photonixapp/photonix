@@ -70,6 +70,8 @@ export const ENVIRONMENT: TypedDocumentNode<
       demo
       sampleData
       analysisDisabled
+      mapTilesUrl
+      mapTilesAttribution
     }
   }
 `
