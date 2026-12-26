@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -6,7 +6,6 @@ from time import time
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
-from django.utils import timezone
 
 from photonix.photos.models import Library, PhotoTag
 from photonix.classifiers.face.model import FaceModel
@@ -29,12 +28,13 @@ class Command(BaseCommand):
             start = time()
             logger.info(f'Updating ANN index for Library {library.id}')
 
-            if PhotoTag.objects.filter(tag__type='F').count() == 0:
+            face_tags = PhotoTag.objects.filter(photo__library_id=library.id, tag__type='F')
+            if not face_tags.exists():
                 logger.info('    No Face PhotoTags in Library so no point in creating face ANN index yet')
-                return
-            if version_date and PhotoTag.objects.filter(updated_at__gt=version_date, tag__type='F').count() == 0:
+                continue
+            if version_date and not face_tags.filter(updated_at__gt=version_date).exists():
                 logger.info('    No new Face PhotoTags in Library so no point in updating face ANN index')
-                return
+                continue
 
             FaceModel(library_id=library.id).retrain_face_similarity_index()
 
