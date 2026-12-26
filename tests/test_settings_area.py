@@ -803,6 +803,15 @@ USER_SAVING_MUTATIONS = {
 }
 
 
+def allowed_request(name, details):
+    """A DEMO_LOCKED_MUTATIONS request with its folder moved inside the roots."""
+    query, variables = DEMO_LOCKED_MUTATIONS[name]
+    variables = variables(details)
+    if 'path' in variables.get('input', {}):
+        variables['input']['path'] = '/data/photos'
+    return query.replace('importPath: "/"', 'importPath: "/data/photos"'), variables
+
+
 class TestOverlappingUserSaves:
     def change_before_save(self, monkeypatch, **changes):
         """Have another request store changes just before each save()."""
@@ -817,7 +826,7 @@ class TestOverlappingUserSaves:
     def test_new_password_survives(self, owner_membership, monkeypatch, name):
         user = owner_membership.user
         User.objects.filter(pk=user.pk).update(
-            has_created_library=False, has_configured_importing=False,
+            is_staff=True, has_created_library=False, has_configured_importing=False,
             has_configured_image_analysis=False,
             avatar_updated_at=timezone.now() if name == 'clearAvatar' else None)
         if name == 'adminSetUserActive':
@@ -825,8 +834,7 @@ class TestOverlappingUserSaves:
             query, variables = SET_USER_ACTIVE, {'userId': str(user.pk), 'isActive': False}
         else:
             client = ApiClient(user=user)
-            query, variables = DEMO_LOCKED_MUTATIONS[name]
-            variables = variables({
+            query, variables = allowed_request(name, {
                 'membership': owner_membership, 'library': owner_membership.library,
                 'path': owner_membership.library.paths.first()})
         self.change_before_save(monkeypatch, password='newer-hash')
@@ -862,11 +870,10 @@ class TestAfterSignup:
         assert get_refresh_token_model().objects.count() == before
 
     def onboarding_step(self, client, name, membership):
-        query, variables = DEMO_LOCKED_MUTATIONS[name]
         details = {'membership': membership}
         if membership.library_id:
             details.update(library=membership.library, path=membership.library.paths.first())
-        content = get_graphql_content(client.post_graphql(query, variables(details)))
+        content = get_graphql_content(client.post_graphql(*allowed_request(name, details)))
         assert list(content['data'].values())[0]['ok'] is True
 
     def session_client(self, user):
