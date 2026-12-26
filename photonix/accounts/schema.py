@@ -4,6 +4,7 @@ import os
 from io import BytesIO
 
 from django.contrib.auth import get_user_model, authenticate, load_backend, login, update_session_auth_hash
+from django.contrib.auth.password_validation import validate_password
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
@@ -46,9 +47,13 @@ class UserType(DjangoObjectType):
         return self.avatar_url
 
 
-def validate_new_password(password):
-    if len(password) < 8:
-        raise GraphQLError('Password must be at least 8 characters long!')
+def validate_new_password(password, user=None):
+    """Apply AUTH_PASSWORD_VALIDATORS. Pass the account (saved or not) so the
+    password is also compared with its username, name and email."""
+    try:
+        validate_password(password, user)
+    except ValidationError as error:
+        raise GraphQLError(' '.join(error.messages))
 
 
 def validate_new_username(username):
@@ -92,12 +97,11 @@ class CreateUser(graphene.Mutation):
             raise GraphQLError('Signup is only available during first-run setup')
         if User.objects.filter(username=username).exists():
             raise GraphQLError('Username already exists!')
-        elif len(password) < 8 and len(password1) < 8:
-            raise GraphQLError('Password must be at least 8 characters long!')
         elif password != password1:
             raise GraphQLError('Password fields do not match!')
         else:
             user = User(username=username)
+            validate_new_password(password1, user)
             user.set_password(password1)
             user.has_set_personal_info = True
             # The first-run user administers the instance (Users settings page).
@@ -227,6 +231,7 @@ class ChangePassword(graphene.Mutation):
         if demo_user_locked(info.context.user):
             raise GraphQLError('Password cannot be changed in demo mode!')
         if authenticate(username=info.context.user.username, password=old_password):
+            validate_new_password(new_password, info.context.user)
             info.context.user.set_password(new_password)
             info.context.user.save()
             update_session_auth_hash(info.context, info.context.user)
@@ -339,7 +344,7 @@ class AdminCreateUser(graphene.Mutation):
         if demo_user_locked(acting_user):
             raise GraphQLError('Users cannot be managed in demo mode!')
         username = validate_new_username(username)
-        validate_new_password(password)
+        validate_new_password(password, User(username=username, email=email or ''))
         if email:
             try:
                 validate_email(email)
@@ -397,7 +402,7 @@ class CreateUserViaInvitation(graphene.Mutation):
         if not invitation:
             raise GraphQLError('Invitation is no longer valid!')
         username = validate_new_username(username)
-        validate_new_password(password)
+        validate_new_password(password, User(username=username))
         user = create_configured_user(username, password)
         LibraryUser.objects.create(library=invitation.library, user=user, owner=False)
         invitation.accepted_by = user

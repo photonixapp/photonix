@@ -90,6 +90,32 @@ User.objects.filter(username='${ADMIN_USER.username}').update(is_staff=True)
     await changePassword('differentpassword1', SETTINGS_USER.password)
   })
 
+  test('explains why a new password is refused', async ({ page }) => {
+    await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
+    await openSettings(page)
+
+    const submit = async (newPw: string) => {
+      await page.getByTestId('old-password-input').fill(SETTINGS_USER.password)
+      await page.getByTestId('new-password-input').fill(newPw)
+      await page.getByTestId('new-password-confirm-input').fill(newPw)
+      await page.getByTestId('account-save').click()
+    }
+
+    // Too short: caught by the form
+    await submit('elevenchars')
+    await expect(
+      page.getByText('New password must be at least 12 characters')
+    ).toBeVisible()
+
+    // Long enough but common: the server's reason is shown
+    await submit('password1234')
+    await expect(page.getByTestId('account-error')).toContainText(
+      'This password is too common.',
+      { timeout: 10000 }
+    )
+    await expect(page.getByTestId('account-success')).toHaveCount(0)
+  })
+
   test('edits profile email and it persists', async ({ page }) => {
     await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
     await openSettings(page)

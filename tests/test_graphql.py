@@ -43,7 +43,7 @@ class TestGraphQL(unittest.TestCase):
         self._library = self._library_user.library
 
         user = self._library_user.user
-        user.set_password('demo123456')
+        user.set_password('quiet-harbour-lantern')
         user.save()
 
         LibraryPath.objects.create(library=self._library, type="St", backend_type='Lo', path='/data/photos/')
@@ -59,7 +59,7 @@ class TestGraphQL(unittest.TestCase):
             'user': user,
             'snow_photo': snow_photo,
             'tree_photo': tree_photo,
-            'password': 'demo123456',
+            'password': 'quiet-harbour-lantern',
         }
 
     def test_user_login_environment(self):
@@ -438,7 +438,7 @@ class TestGraphQL(unittest.TestCase):
                 }
               }
         """
-        response = self.api_client.post_graphql(mutation, {'oldPassword': self.defaults['password'],'newPassword': 'download123'})
+        response = self.api_client.post_graphql(mutation, {'oldPassword': self.defaults['password'],'newPassword': 'amber-meadow-bicycle'})
         data = get_graphql_content(response)
         assert response.status_code == 200
         assert tuple(tuple(data.values())[0].values())[0].get('ok')
@@ -885,7 +885,7 @@ class TestGraphQLOnboarding(unittest.TestCase):
             }
         """
         response = self.api_client.post_graphql(
-            mutation, {'username': 'demo', 'password': 'demo12345', 'password1': 'demo12345'})
+            mutation, {'username': 'demo', 'password': 'copper-window-orchard', 'password1': 'copper-window-orchard'})
         data = get_graphql_content(response)
         assert response.status_code == 200
         assert data['data']['createUser']['hasSetPersonalInfo']
