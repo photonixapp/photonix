@@ -259,6 +259,8 @@ function StorageCard({
 }) {
   const { valueOf, toggle } = useLibraryToggles(libraryId, setting)
   const [updateLibrary, { loading }] = useMutation(UPDATE_LIBRARY)
+  const { data: profileData } = useQuery(GET_PROFILE)
+  const profile = profileData?.profile
   const [deleteAfterImport, setDeleteAfterImport] = useState(
     !!setting.deleteAfterImport
   )
@@ -305,68 +307,113 @@ function StorageCard({
           data-testid="setting-watchPhotos"
         />
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            e.stopPropagation()
-            form.handleSubmit()
-          }}
-          className="space-y-4 border-t border-white/5 pt-4"
-        >
-          <form.Field name="sourceFolder">
-            {(field) => (
-              <Input
-                label="Source folder"
-                name={field.name}
-                value={field.state.value}
-                onChange={(e) => field.handleChange(e.target.value)}
-                onBlur={field.handleBlur}
-                error={getErrorMessage(field.state.meta.errors)}
-                hint="Base path on the server where photos are stored"
-                data-testid="library-source-folder-input"
-              />
-            )}
-          </form.Field>
-          <form.Field name="importPath">
-            {(field) => (
-              <Input
-                label="Import path (optional)"
-                name={field.name}
-                value={field.state.value}
-                onChange={(e) => field.handleChange(e.target.value)}
-                onBlur={field.handleBlur}
-                hint="Additional folder to import from; leave empty for none"
-                data-testid="library-import-path-input"
-              />
-            )}
-          </form.Field>
-          <Switch
-            label="Delete after import"
-            description="Remove photos from the import path once imported"
-            checked={deleteAfterImport}
-            onChange={(e) => setDeleteAfterImport(e.target.checked)}
-            data-testid="library-delete-after-import"
-          />
-          {saved && (
-            <div
-              className="rounded-md bg-green-800/60 p-3 text-sm text-green-200"
-              data-testid="library-storage-success"
-            >
-              Saved!
-            </div>
-          )}
-          <div className="flex justify-end">
-            <Button
-              type="submit"
-              isLoading={loading}
-              data-testid="library-storage-save"
-            >
-              Save
-            </Button>
+        {/* Neither variant until the profile says which one applies */}
+        {profile && !profile.isStaff && (
+          <div
+            className="space-y-3 border-t border-white/5 pt-4"
+            data-testid="library-folders-readonly"
+          >
+            <ReadOnlyFolder
+              label="Source folder"
+              value={setting.sourceFolder}
+              testId="library-source-folder-text"
+            />
+            <ReadOnlyFolder
+              label="Import path"
+              value={setting.importPath}
+              testId="library-import-path-text"
+            />
+            <p className="text-xs text-neutral-500">
+              Ask an admin to change these folders.
+            </p>
           </div>
-        </form>
+        )}
+
+        {profile?.isStaff && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              form.handleSubmit()
+            }}
+            className="space-y-4 border-t border-white/5 pt-4"
+          >
+            <form.Field name="sourceFolder">
+              {(field) => (
+                <Input
+                  label="Source folder"
+                  name={field.name}
+                  value={field.state.value}
+                  onChange={(e) => field.handleChange(e.target.value)}
+                  onBlur={field.handleBlur}
+                  error={getErrorMessage(field.state.meta.errors)}
+                  hint="Base path on the server where photos are stored"
+                  data-testid="library-source-folder-input"
+                />
+              )}
+            </form.Field>
+            <form.Field name="importPath">
+              {(field) => (
+                <Input
+                  label="Import path (optional)"
+                  name={field.name}
+                  value={field.state.value}
+                  onChange={(e) => field.handleChange(e.target.value)}
+                  onBlur={field.handleBlur}
+                  hint="Additional folder to import from; leave empty for none"
+                  data-testid="library-import-path-input"
+                />
+              )}
+            </form.Field>
+            <Switch
+              label="Delete after import"
+              description="Remove photos from the import path once imported"
+              checked={deleteAfterImport}
+              onChange={(e) => setDeleteAfterImport(e.target.checked)}
+              data-testid="library-delete-after-import"
+            />
+            {saved && (
+              <div
+                className="rounded-md bg-green-800/60 p-3 text-sm text-green-200"
+                data-testid="library-storage-success"
+              >
+                Saved!
+              </div>
+            )}
+            <div className="flex justify-end">
+              <Button
+                type="submit"
+                isLoading={loading}
+                data-testid="library-storage-save"
+              >
+                Save
+              </Button>
+            </div>
+          </form>
+        )}
       </div>
     </SettingsCard>
+  )
+}
+
+function ReadOnlyFolder({
+  label,
+  value,
+  testId,
+}: {
+  label: string
+  value: string | null
+  testId: string
+}) {
+  return (
+    <div>
+      <span className="mb-1.5 block text-sm font-medium text-neutral-300">
+        {label}
+      </span>
+      <span className="block break-all text-sm text-neutral-400" data-testid={testId}>
+        {value || 'None'}
+      </span>
+    </div>
   )
 }
 

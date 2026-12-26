@@ -13,6 +13,11 @@ import {
   SET_AVATAR,
   UPDATE_PROFILE,
 } from '../../lib/account/graphql'
+import {
+  pauseTokenRefresh,
+  resumeTokenRefresh,
+} from '../../lib/auth/token-refresh'
+import { MIN_PASSWORD_LENGTH, PASSWORD_HINT } from '../../lib/auth/password'
 import { getErrorMessage } from '../../lib/onboarding'
 import { addToast } from '../../lib/ui/store'
 
@@ -287,7 +292,12 @@ function ProfileCard({
 const passwordSchema = z
   .object({
     oldPassword: z.string().min(1, 'Old password is required'),
-    newPassword: z.string().min(8, 'New password must be at least 8 characters'),
+    newPassword: z
+      .string()
+      .min(
+        MIN_PASSWORD_LENGTH,
+        `New password must be at least ${MIN_PASSWORD_LENGTH} characters`
+      ),
     newPasswordConfirm: z.string().min(1, 'Please confirm your new password'),
   })
   .refine((data) => data.newPassword === data.newPasswordConfirm, {
@@ -298,7 +308,9 @@ const passwordSchema = z
 /** The change-password form (moved unchanged from the old Account modal,
  * keeping its testids so existing e2e coverage carries over). */
 function PasswordCard() {
-  const [changePassword, { loading }] = useMutation(CHANGE_PASSWORD)
+  const [changePassword] = useMutation(CHANGE_PASSWORD)
+  // Covers the token refreshes around the mutation as well
+  const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
 
@@ -312,7 +324,11 @@ function PasswordCard() {
     onSubmit: async ({ value }) => {
       setFormError(null)
       setSaved(false)
+      setSaving(true)
+      let changed = false
+      let replacementToken: string | null | undefined
       try {
+        await pauseTokenRefresh()
         const result = await changePassword({
           variables: {
             oldPassword: value.oldPassword,
@@ -320,8 +336,8 @@ function PasswordCard() {
           },
         })
         if (result.data?.changePassword.ok) {
-          setSaved(true)
-          form.reset()
+          changed = true
+          replacementToken = result.data.changePassword.refreshToken
         } else {
           setFormError("Old password doesn't match!")
         }
@@ -329,6 +345,15 @@ function PasswordCard() {
         setFormError(
           err instanceof Error ? err.message : 'Failed to change password'
         )
+      } finally {
+        await resumeTokenRefresh(replacementToken)
+        setSaving(false)
+      }
+      // Only once this device holds its new session, so that reloading the
+      // page on seeing the message is safe.
+      if (changed) {
+        setSaved(true)
+        form.reset()
       }
     },
   })
@@ -368,6 +393,7 @@ function PasswordCard() {
               onBlur={field.handleBlur}
               error={getErrorMessage(field.state.meta.errors)}
               autoComplete="new-password"
+              hint={PASSWORD_HINT}
               data-testid="new-password-input"
             />
           )}
@@ -402,12 +428,13 @@ function PasswordCard() {
             className="rounded-md bg-green-800/60 p-3 text-sm text-green-200"
             data-testid="account-success"
           >
-            Password saved!
+            Password changed. Your other devices will be signed out within 15
+            minutes.
           </div>
         )}
 
         <div className="flex justify-end pt-2">
-          <Button type="submit" isLoading={loading} data-testid="account-save">
+          <Button type="submit" isLoading={saving} data-testid="account-save">
             Save
           </Button>
         </div>

@@ -207,8 +207,9 @@ export interface ImageAnalysisResponse {
 }
 
 export interface AfterSignupResponse {
+  // Null unless this browser has just finished onboarding
   afterSignup: {
-    token: string
-    refreshToken: string
+    token: string | null
+    refreshToken: string | null
   }
 }
