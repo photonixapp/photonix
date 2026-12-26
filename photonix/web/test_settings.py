@@ -21,6 +21,8 @@ CACHE_DIR = str(Path(DATA_DIR) / 'cache')
 MODEL_DIR = str(Path(DATA_DIR) / 'models')
 PHOTO_RAW_PROCESSED_DIR = str(Path(DATA_DIR) / 'raw-photos-processed')
 THUMBNAIL_ROOT = str(Path(CACHE_DIR) / 'thumbnails')
+# Fixed, since the default depends on whether the machine has a /data folder
+LIBRARY_PATH_ROOTS = ['/data']
 
 # Some classifier assets are placed directly in the real models dir
 # (data/models/<name>) rather than published in the downloadable manifest, so
