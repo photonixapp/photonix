@@ -94,6 +94,20 @@ def blacklisted_type(file):
         return True
     return False
 
+def is_importable(path):
+    """Whether a file found in a library folder is one we try to record."""
+    return (SYNOLOGY_THUMBNAILS_DIR_NAME not in os.path.dirname(path)
+            and not blacklisted_type(os.path.basename(path)))
+
+
+def importable_files(directory):
+    """The files under directory that a rescan would try to record."""
+    for r, d, f in os.walk(directory):
+        for fn in sorted(f):
+            if is_importable(os.path.join(r, fn)):
+                yield os.path.join(r, fn)
+
+
 def import_photos_from_dir(orig, library, move=False):
     imported = 0
     were_duplicates = 0
