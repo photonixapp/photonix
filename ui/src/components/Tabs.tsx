@@ -1,6 +1,7 @@
 import { Link, useRouterState } from '@tanstack/react-router'
 import { Clock, Images, Map } from 'lucide-react'
 import { useSearchStore } from '../lib/search/store'
+import { withoutHistoryEntry } from '../lib/search/url'
 
 const TABS = [
   { to: '/', label: 'Timeline', icon: Clock },
@@ -15,6 +16,7 @@ const TABS = [
 export function Tabs() {
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const clearAll = useSearchStore((s) => s.clearAll)
+  const mode = useSearchStore((s) => s.mode)
 
   const activeIndex = Math.max(
     0,
@@ -44,7 +46,18 @@ export function Tabs() {
             <Link
               key={tab.to}
               to={tab.to}
-              onClick={() => clearAll()}
+              // Natural language mode outlasts a tab switch, unlike the search
+              search={
+                (tab.to !== '/albums' && mode === 'semantic'
+                  ? { mode }
+                  : {}) as never
+              }
+              onClick={(e) => {
+                // Opening in another tab leaves this one as it is
+                if (e.ctrlKey || e.metaKey || e.shiftKey) return
+                // The entry being left keeps its filters, for Back
+                withoutHistoryEntry('skip', clearAll)
+              }}
               className={`relative z-10 flex flex-1 items-center justify-center gap-2 text-sm font-medium transition-colors ${
                 isActive ? 'text-[#1d1d1d]' : 'text-[#ddd] hover:text-white'
               }`}

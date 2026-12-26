@@ -4,6 +4,7 @@ import { GET_ALL_FILTERS, type AllFiltersResponse } from './graphql'
 import type { AutocompleteOption, FilterType } from './types'
 import { useLibrariesStore } from '../libraries'
 import { useSearchStore } from './store'
+import { isFilterId } from './url'
 
 /**
  * Debounce hook - better than setTimeout approach
@@ -112,6 +113,8 @@ export function useAutocomplete() {
   return { options: filteredOptions, loading }
 }
 
+const MAX_WORDS = 10
+
 /**
  * Build the complete filter string for photos query
  */
@@ -136,8 +139,14 @@ export function usePhotoFilters(): string {
     // mode, where the input is a natural-language query submitted on Enter;
     // letting it leak here would filter the grid/map on every debounce tick
     // while the user is still composing their sentence.
-    if (mode !== 'semantic' && debouncedSearch.trim()) {
-      parts.push(debouncedSearch.trim())
+    if (mode !== 'semantic') {
+      // Words with a colon are filter ids to the server, which fails on
+      // malformed ones - and the text can come from a shared link. Each word
+      // also slows the query down a lot, so they are limited.
+      const words = debouncedSearch
+        .split(' ')
+        .filter((w) => w && (!w.includes(':') || isFilterId(w)))
+      parts.push(...[...new Set(words)].slice(0, MAX_WORDS))
     }
 
     return parts.join(' ')

@@ -10,15 +10,11 @@ interface PhotoListState {
   // Current photo index
   currentIndex: number
 
-  // Scroll position to restore when returning to grid
-  scrollPosition: number
-
   // Actions
   setPhotoList: (ids: string[], rotations?: Record<string, number>) => void
   updateRotation: (photoId: string, rotation: number) => void
   setCurrentPhotoId: (id: string) => void
   setCurrentIndex: (index: number) => void
-  saveScrollPosition: (position: number) => void
 
   // Navigation helpers
   getCurrentPhotoId: () => string | null
@@ -35,7 +31,6 @@ export const usePhotoListStore = create<PhotoListState>()((set, get) => ({
   photoIds: [],
   rotationsByPhotoId: {},
   currentIndex: -1,
-  scrollPosition: 0,
 
   setPhotoList: (ids, rotations) => set({
     photoIds: ids,
@@ -55,8 +50,6 @@ export const usePhotoListStore = create<PhotoListState>()((set, get) => ({
   },
 
   setCurrentIndex: (index) => set({ currentIndex: index }),
-
-  saveScrollPosition: (position) => set({ scrollPosition: position }),
 
   getCurrentPhotoId: () => {
     const { photoIds, currentIndex } = get()

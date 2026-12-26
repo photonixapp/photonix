@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useMutation, useApolloClient } from '@apollo/client/react'
-import { useNavigate } from '@tanstack/react-router'
+import { useNavigate, useRouter } from '@tanstack/react-router'
 import { PhotoToolbar } from './PhotoToolbar'
 import { PhotoCarousel, useCarouselNavigation } from './PhotoCarousel'
 import { NavigationArrows } from './NavigationArrows'
@@ -22,6 +22,7 @@ interface PhotoDetailViewProps {
 
 export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
   const navigate = useNavigate()
+  const router = useRouter()
   const carouselRef = useRef<HTMLDivElement>(null)
   const resolution = useOptimalResolution()
 
@@ -76,13 +77,22 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     onRotationChange: handleRotationChange,
   })
 
-  const goToHome = useCallback(() => {
-    navigate({ to: '/' })
-  }, [navigate])
+  // Back to the timeline, album or map the photo was opened from; a photo
+  // address opened directly closes to the timeline
+  const isClosing = useRef(false)
+  const close = useCallback(() => {
+    // Back is asynchronous: a second Escape must not go back twice
+    if (isClosing.current) return
+    isClosing.current = true
+    if (router.history.location.state.fromBrowse) {
+      router.history.back()
+    } else {
+      navigate({ to: '/' })
+    }
+  }, [navigate, router])
 
-  // Soft-delete the current photo, then return to the grid. The grid's Photos
-  // query is only refetchable once it's mounted again, so refetch after the
-  // navigation completes.
+  // Soft-delete the current photo, then return to the grid. The grid isn't
+  // mounted yet, so drop its cached lists for them to be fetched afresh.
   const [setPhotosDeleted] = useMutation(SET_PHOTOS_DELETED)
   const client = useApolloClient()
   const handleDelete = useCallback(async () => {
@@ -93,15 +103,16 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
       })
       if (result.data?.setPhotosDeleted.ok) {
         addToast('Photo deleted', 'success')
-        await navigate({ to: '/' })
-        void client.refetchQueries({ include: ['Photos'] })
+        client.cache.evict({ fieldName: 'allPhotos' })
+        client.cache.evict({ fieldName: 'mapPhotos' })
+        close()
       } else {
         addToast("Couldn't delete photo")
       }
     } catch {
       addToast("Couldn't delete photo")
     }
-  }, [currentPhoto.id, setPhotosDeleted, navigate, client])
+  }, [currentPhoto.id, setPhotosDeleted, close, client])
 
   const toggleInfo = useCallback(() => {
     setShowInfo((prev) => !prev)
@@ -151,12 +162,13 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     setCurrentPhotoId(newPhotoId)
     // Update URL in browser history - the route component will detect this is a
     // carousel navigation and skip refetching
-    window.history.replaceState(null, '', `/photo/${newPhotoId}`)
-  }, [])
+    // The entry's state is kept, so that closing still goes back
+    router.history.replace(`/photo/${newPhotoId}`, router.history.location.state)
+  }, [router])
 
   // Keyboard shortcuts - use carousel scroll for prev/next
   useKeyboardShortcuts({
-    onEscape: goToHome,
+    onEscape: close,
     onPrev: scrollToPrev,
     onNext: scrollToNext,
     onTogglePeopleBoxes: togglePeopleBoxes,
@@ -173,7 +185,7 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
       {/* Toolbar - z-50 to appear above sidebar (z-40) */}
       {showToolbar && (
         <PhotoToolbar
-          onBack={goToHome}
+          onBack={close}
           onRotateCW={rotateClockwise}
           onRotateCCW={rotateCounterClockwise}
           downloadUrl={photo.downloadUrl}

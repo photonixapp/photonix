@@ -3,6 +3,7 @@ import { Link, useRouter } from '@tanstack/react-router'
 import { ArrowLeft, KeyRound, Library, Users } from 'lucide-react'
 import { useQuery } from '@apollo/client/react'
 import { GET_PROFILE } from '../../lib/auth/graphql'
+import { leaveSettings } from '../../lib/settings/origin'
 
 interface SettingsShellProps {
   children: ReactNode
@@ -24,7 +25,7 @@ export function SettingsShell({ children }: SettingsShellProps) {
   // Always exits the settings area (in-section navigation has the sidebar;
   // the browser back button still walks history normally).
   const goBack = () => {
-    router.navigate({ to: '/' })
+    if (!leaveSettings(router.history)) router.navigate({ to: '/' })
   }
 
   const navItems = [

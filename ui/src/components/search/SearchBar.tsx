@@ -4,8 +4,9 @@ import { FilterPill } from './FilterPill'
 import { FilterPanel } from './FilterPanel'
 import { AutocompleteDropdown } from './AutocompleteDropdown'
 import { useSearchStore } from '../../lib/search/store'
+import { withoutHistoryEntry } from '../../lib/search/url'
 import { useAutocomplete } from '../../lib/search/hooks'
-import { KEYS } from '../../lib/search/constants'
+import { KEYS, MAX_TEXT } from '../../lib/search/constants'
 import { useLibrariesStore } from '../../lib/libraries'
 import type { AutocompleteOption, SelectedFilter } from '../../lib/search/types'
 
@@ -29,7 +30,8 @@ export function SearchBar() {
   const { getActiveLibrary } = useLibrariesStore()
   // The natural-language mode is only offered when the active library has the
   // CLIP semantic-search analyzer enabled.
-  const semanticAvailable = !!getActiveLibrary()?.classificationClipEnabled
+  const activeLibrary = getActiveLibrary()
+  const semanticAvailable = !!activeLibrary?.classificationClipEnabled
   const isSemantic = mode === 'semantic'
 
   const { options } = useAutocomplete()
@@ -40,10 +42,11 @@ export function SearchBar() {
   // If semantic search stops being available (e.g. library switch), fall back
   // to filter mode so the bar never gets stuck in an unusable state.
   useEffect(() => {
-    if (isSemantic && !semanticAvailable) {
-      setMode('filters')
+    // Wait for the libraries: a reloaded semantic search is valid until then
+    if (isSemantic && activeLibrary && !semanticAvailable) {
+      withoutHistoryEntry('replace', () => setMode('filters'))
     }
-  }, [isSemantic, semanticAvailable, setMode])
+  }, [isSemantic, activeLibrary, semanticAvailable, setMode])
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -76,8 +79,9 @@ export function SearchBar() {
         name: option.name,
         group: option.type,
       }
-      addFilter(filter)
+      // Cleared first, so Back doesn't bring the half-typed word back
       setSearchText('')
+      addFilter(filter)
       setShowDropdown(false)
       inputRef.current?.focus()
     },
@@ -238,6 +242,7 @@ export function SearchBar() {
           ref={inputRef}
           type="text"
           value={searchText}
+          maxLength={MAX_TEXT}
           onChange={handleInputChange}
           onKeyDown={handleKeyDown}
           onFocus={() => {

@@ -7,6 +7,7 @@ import { AddTagModal } from './AddTagModal'
 import { useKeyboardSelection } from './hooks/useKeyboardSelection'
 import { useInfiniteScroll } from './hooks/useInfiniteScroll'
 import { useLibrariesStore } from '../../lib/libraries'
+import { useScrollRestoration } from '../../lib/scroll-restoration'
 import { usePhotoFilters, useSearchStore } from '../../lib/search'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
 import {
@@ -40,7 +41,8 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
   const isSemantic = mode === 'semantic' && !!semanticQuery && !albumId
   const navigate = useNavigate()
   const client = useApolloClient()
-  const { setPhotoList, saveScrollPosition, scrollPosition } = usePhotoListStore()
+  const { setPhotoList } = usePhotoListStore()
+  const [grid, setGrid] = useState<HTMLUListElement | null>(null)
 
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null)
@@ -101,13 +103,6 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
       setPhotoList(allPhotoIds, rotationsByPhotoId)
     }
   }, [allPhotoIds, rotationsByPhotoId, setPhotoList])
-
-  // Restore scroll position when returning from photo detail
-  useEffect(() => {
-    if (scrollPosition > 0) {
-      window.scrollTo(0, scrollPosition)
-    }
-  }, [scrollPosition])
 
   const toggleSelection = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -252,6 +247,14 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
     onLoadMore: loadMore,
   })
 
+  useScrollRestoration(grid, {
+    count: photos.length,
+    settled: isSemantic
+      ? !!semanticData && !semanticLoading
+      : !!data && !loading,
+    hasNextPage,
+  })
+
   const isSelecting = selectedIds.length > 0
 
   const handleMouseDown = useCallback(
@@ -283,12 +286,14 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
   const handleClick = useCallback(
     (photoId: string) => () => {
       if (!isSelecting && !ctrlKeyPressed && !shiftKeyPressed) {
-        // Save scroll position before navigating
-        saveScrollPosition(window.scrollY)
-        navigate({ to: '/photo/$id', params: { id: photoId } })
+        navigate({
+          to: '/photo/$id',
+          params: { id: photoId },
+          state: { fromBrowse: true },
+        })
       }
     },
-    [isSelecting, ctrlKeyPressed, shiftKeyPressed, saveScrollPosition, navigate]
+    [isSelecting, ctrlKeyPressed, shiftKeyPressed, navigate]
   )
 
   const showSelectable = isSelecting || ctrlKeyPressed || shiftKeyPressed
@@ -334,6 +339,7 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
   return (
     <>
       <ul
+        ref={setGrid}
         className="m-0 p-10 grid grid-cols-[repeat(auto-fill,minmax(110px,1fr))] gap-5 max-md:p-5 max-md:grid-cols-[repeat(auto-fill,minmax(100px,1fr))] max-sm:p-2.5 max-sm:grid-cols-[repeat(auto-fill,minmax(90px,1fr))] max-sm:gap-2.5"
         data-testid="thumbnails-grid"
       >
