@@ -10,10 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from photonix.photos.models import Lens, Photo, PhotoTag, Tag
+from photonix.photos.models import Library, LibraryPath, LibraryUser, Lens, Photo, PhotoTag, Tag
 from photonix.photos.utils.db import record_photo
+from photonix.web.settings import parse_library_path_roots
 from .conftest import ApiClient
-from .factories import LibraryUserFactory
+from .factories import LibraryUserFactory, UserFactory
 from .utils import get_graphql_content
 
 
@@ -270,8 +271,6 @@ def test_anonymous_cannot_run_onboarding_mutations_for_existing_user(victim):
     """
     from django.contrib.auth.models import AnonymousUser
 
-    from photonix.photos.models import Library, LibraryPath
-
     client = ApiClient(user=AnonymousUser())
     victim_path = LibraryPath.objects.create(
         library=victim['library'], type='St', backend_type='Lo',
@@ -386,3 +385,325 @@ def test_anonymous_user_cannot_read_or_mutate(victim):
     get_graphql_errors(response)
     victim['photo'].refresh_from_db()
     assert victim['photo'].star_rating is None
+
+
+# Library folders: only site admins choose them, and only inside allowed roots
+
+CREATE_LIBRARY = """
+    mutation ($input: CreateLibraryInput!) {
+        createLibrary(input: $input) { ok libraryId }
+    }
+"""
+
+UPDATE_LIBRARY = """
+    mutation ($input: UpdateLibraryInput!) {
+        updateLibrary(input: $input) { ok }
+    }
+"""
+
+UPDATE_SOURCE_FOLDER = """
+    mutation ($sourceFolder: String!, $libraryId: ID) {
+        updateSourceFolder(input: {sourceFolder: $sourceFolder, libraryId: $libraryId}) {
+            ok sourceFolder
+        }
+    }
+"""
+
+PHOTO_IMPORTING = """
+    mutation ($addAnotherPath: Boolean!, $importPath: String, $userId: ID!,
+              $libraryId: ID!, $libraryPathId: ID!) {
+        PhotoImporting(input: {watchForChanges: true, addAnotherPath: $addAnotherPath,
+                               importPath: $importPath, userId: $userId,
+                               libraryId: $libraryId, libraryPathId: $libraryPathId}) { ok }
+    }
+"""
+
+
+@pytest.fixture
+def data_root(settings):
+    settings.LIBRARY_PATH_ROOTS = ['/data']
+
+
+def make_library(is_staff=False, owner=True, source='/data/photos', **user_fields):
+    membership = LibraryUserFactory(
+        owner=owner, user=UserFactory(is_staff=is_staff, **user_fields))
+    store = LibraryPath.objects.create(
+        library=membership.library, type='St', backend_type='Lo', path=source)
+    return membership.user, membership.library, store
+
+
+def folder_state():
+    return (
+        sorted(Library.objects.values_list('id', 'name')),
+        sorted(LibraryPath.objects.values_list(
+            'id', 'type', 'path', 'watch_for_changes', 'delete_after_import')),
+        sorted(LibraryUser.objects.values_list('id', 'user_id', 'owner')),
+    )
+
+
+def assert_refused(user, query, variables, message):
+    before = folder_state()
+    content = get_graphql_errors(ApiClient(user=user).post_graphql(query, variables))
+    assert message in content['errors'][0]['message']
+    assert folder_state() == before
+
+
+def create_input(path, user=None, backend_type='Lo'):
+    data = {'name': 'New library', 'backendType': backend_type, 'path': path}
+    if user:
+        data['userId'] = str(user.pk)
+    return {'input': data}
+
+
+def update_input(library, **fields):
+    return {'input': {'libraryId': str(library.id), **fields}}
+
+
+def importing_input(user, library, store, import_path='/data/import', add=True):
+    variables = {
+        'addAnotherPath': add, 'userId': str(user.pk),
+        'libraryId': str(library.id), 'libraryPathId': str(store.id)}
+    if import_path is not None:
+        variables['importPath'] = import_path
+    return variables
+
+
+@pytest.mark.parametrize('owner', [True, False])
+@pytest.mark.parametrize('with_user_id', [True, False])
+def test_non_staff_cannot_create_a_library(db, data_root, owner, with_user_id):
+    user, _, _ = make_library(owner=owner)
+    for backend_type in ('Lo', 'S3'):
+        assert_refused(
+            user, CREATE_LIBRARY,
+            create_input('/data/photos', user if with_user_id else None, backend_type),
+            'Only admins can create libraries!')
+
+
+@pytest.mark.parametrize('fields', [
+    {'sourceFolder': '/data/elsewhere'},
+    {'importPath': '/data/import'},
+    {'importPath': ''},
+    {'importPath': '/data/old-import', 'deleteAfterImport': True},
+])
+def test_non_staff_owner_cannot_change_folders(db, data_root, fields):
+    user, library, _ = make_library()
+    LibraryPath.objects.create(
+        library=library, type='Im', backend_type='Lo', path='/data/old-import')
+    assert_refused(
+        user, UPDATE_LIBRARY, update_input(library, name='Renamed', **fields),
+        'Only admins can change library folders!')
+
+
+def test_non_staff_cannot_use_other_folder_mutations(db, data_root):
+    user, library, store = make_library()
+    assert_refused(
+        user, UPDATE_SOURCE_FOLDER,
+        {'sourceFolder': '/data/elsewhere', 'libraryId': str(library.id)},
+        'Only admins can change library folders!')
+    assert_refused(
+        user, PHOTO_IMPORTING, importing_input(user, library, store),
+        'Only admins can change library folders!')
+
+    member = UserFactory()
+    LibraryUser.objects.create(library=library, user=member, owner=False)
+    assert_refused(
+        member, PHOTO_IMPORTING, importing_input(member, library, store),
+        'Only admins can change library folders!')
+    assert_refused(
+        member, UPDATE_LIBRARY, update_input(library, sourceFolder='/data/elsewhere'),
+        'not the owner')
+
+
+def test_non_staff_owner_can_still_manage_their_library(db, data_root):
+    # Paths stored outside the roots keep working as long as they are unchanged
+    user, library, store = make_library(source='/mnt/legacy')
+    import_path = LibraryPath.objects.create(
+        library=library, type='Im', backend_type='Lo', path='/mnt/incoming',
+        delete_after_import=True)
+    client = ApiClient(user=user)
+    get_graphql_content(client.post_graphql(UPDATE_LIBRARY, update_input(
+        library, name='Renamed', classificationColorEnabled=False, watchPhotos=True,
+        sourceFolder='/mnt/legacy', importPath='/mnt/incoming', deleteAfterImport=True)))
+    library.refresh_from_db()
+    store.refresh_from_db()
+    import_path.refresh_from_db()
+    assert library.name == 'Renamed'
+    assert library.classification_color_enabled is False
+    assert store.watch_for_changes is True
+    assert store.path == '/mnt/legacy'
+    assert import_path.path == '/mnt/incoming'
+    assert import_path.delete_after_import is True
+
+
+def test_resending_the_source_folder_is_not_a_change(db, data_root):
+    user, library, store = make_library(source='/mnt/legacy')
+    content = get_graphql_content(ApiClient(user=user).post_graphql(
+        UPDATE_SOURCE_FOLDER, {'sourceFolder': '/mnt/legacy', 'libraryId': str(library.id)}))
+    assert content['data']['updateSourceFolder']['ok'] is True
+    store.refresh_from_db()
+    assert store.path == '/mnt/legacy'
+
+
+def test_non_staff_can_finish_importing_without_an_extra_folder(db, data_root):
+    user, library, store = make_library(has_configured_importing=False)
+    get_graphql_content(ApiClient(user=user).post_graphql(
+        PHOTO_IMPORTING, importing_input(user, library, store, import_path=None, add=False)))
+    store.refresh_from_db()
+    assert store.watch_for_changes is True
+
+
+@pytest.mark.parametrize('path', [
+    '/etc', 'relative/path', '/data/../etc', '/data/photos/../photos', '/database', '/data/bad\x00name'])
+def test_staff_cannot_leave_the_allowed_roots(db, data_root, path):
+    user, library, store = make_library(is_staff=True)
+    message = 'Folder must be an absolute path inside: /data'
+    assert_refused(user, CREATE_LIBRARY, create_input(path), message)
+    assert_refused(user, CREATE_LIBRARY, create_input(path, user), message)
+    assert_refused(user, UPDATE_LIBRARY, update_input(library, name='Renamed', sourceFolder=path), message)
+    assert_refused(user, UPDATE_LIBRARY, update_input(library, name='Renamed', importPath=path), message)
+    assert_refused(
+        user, UPDATE_SOURCE_FOLDER, {'sourceFolder': path, 'libraryId': str(library.id)}, message)
+    assert_refused(user, PHOTO_IMPORTING, importing_input(user, library, store, path), message)
+
+
+@pytest.mark.parametrize('import_path', [None, '', '   '])
+def test_missing_import_path_is_refused(db, data_root, import_path):
+    user, library, store = make_library(is_staff=True)
+    assert_refused(
+        user, PHOTO_IMPORTING, importing_input(user, library, store, import_path),
+        'Folder must be an absolute path inside: /data')
+
+
+def test_symlink_leading_out_of_a_root_is_refused(db, settings, tmp_path):
+    (tmp_path / 'root').mkdir()
+    (tmp_path / 'outside').mkdir()
+    (tmp_path / 'root' / 'link').symlink_to(tmp_path / 'outside')
+    settings.LIBRARY_PATH_ROOTS = [str(tmp_path / 'root')]
+    user, _, _ = make_library(is_staff=True)
+    assert_refused(
+        user, CREATE_LIBRARY, create_input(str(tmp_path / 'root' / 'link')),
+        'Folder must be an absolute path inside')
+
+
+def test_each_configured_root_is_allowed_and_paths_are_stripped(db, settings):
+    settings.LIBRARY_PATH_ROOTS = ['/data', '/photos']
+    user, library, store = make_library(is_staff=True)
+    client = ApiClient(user=user)
+    content = get_graphql_content(client.post_graphql(CREATE_LIBRARY, create_input(' /photos/new ')))
+    created = LibraryPath.objects.get(library_id=content['data']['createLibrary']['libraryId'])
+    assert created.path == '/photos/new'
+    get_graphql_content(client.post_graphql(UPDATE_LIBRARY, update_input(
+        library, sourceFolder=' /data/moved ', importPath=' /photos/import ')))
+    store.refresh_from_db()
+    assert store.path == '/data/moved'
+    assert library.paths.get(type='Im').path == '/photos/import'
+    get_graphql_content(client.post_graphql(
+        UPDATE_SOURCE_FOLDER, {'sourceFolder': ' /photos/again ', 'libraryId': str(library.id)}))
+    assert LibraryPath.objects.filter(library=library, path='/photos/again').exists()
+    assert_refused(
+        user, CREATE_LIBRARY, create_input('/etc'),
+        'Folder must be an absolute path inside: /data, /photos')
+
+
+def test_demo_signup_can_onboard_inside_the_roots(db, data_root, monkeypatch):
+    monkeypatch.setattr('photonix.web.utils.demo_mode_enabled', lambda: True)
+    user = UserFactory(
+        has_created_library=False, has_configured_importing=False,
+        has_configured_image_analysis=False)
+    client = ApiClient(user=user)
+
+    # Without the wizard's userId this is not onboarding
+    assert_refused(user, CREATE_LIBRARY, create_input('/data/photos'), 'Only admins')
+    assert_refused(user, CREATE_LIBRARY, create_input('/etc', user), 'Folder must be')
+
+    content = get_graphql_content(client.post_graphql(
+        CREATE_LIBRARY, create_input('/data/photos', user)))
+    library = Library.objects.get(id=content['data']['createLibrary']['libraryId'])
+    store = library.paths.get(type='St')
+    # Going back in the wizard and resubmitting the step works
+    get_graphql_content(client.post_graphql(CREATE_LIBRARY, create_input('/data/photos', user)))
+
+    assert_refused(
+        user, PHOTO_IMPORTING, importing_input(user, library, store, '/etc'), 'Folder must be')
+    for _ in range(2):
+        get_graphql_content(client.post_graphql(
+            PHOTO_IMPORTING, importing_input(user, library, store)))
+
+    user.has_configured_image_analysis = True
+    user.save()
+    assert_refused(user, CREATE_LIBRARY, create_input('/data/more', user), 'Only admins')
+    assert_refused(user, PHOTO_IMPORTING, importing_input(user, library, store), 'Only admins')
+
+
+def test_relative_path_is_refused_even_if_it_resolves_inside_a_root(
+        db, settings, tmp_path, monkeypatch):
+    (tmp_path / 'photos').mkdir()
+    monkeypatch.chdir(tmp_path)
+    settings.LIBRARY_PATH_ROOTS = [str(tmp_path)]
+    user, _, _ = make_library(is_staff=True)
+    assert_refused(
+        user, CREATE_LIBRARY, create_input('photos'), 'Folder must be an absolute path inside')
+
+
+def test_unfinished_wizard_gives_no_exemption_outside_demo_mode(db, data_root):
+    user, library, store = make_library(
+        has_set_personal_info=False, has_created_library=False,
+        has_configured_importing=False, has_configured_image_analysis=False)
+    assert_refused(
+        user, CREATE_LIBRARY, create_input('/data/photos', user),
+        'Only admins can create libraries!')
+    assert_refused(
+        user, PHOTO_IMPORTING, importing_input(user, library, store),
+        'Only admins can change library folders!')
+
+
+@pytest.mark.parametrize('owner_is_staff', [True, False])
+def test_update_source_folder_writes_the_store_row(db, data_root, owner_is_staff):
+    membership = LibraryUserFactory(user=UserFactory(is_staff=owner_is_staff))
+    user, library = membership.user, membership.library
+    import_path = LibraryPath.objects.create(
+        library=library, type='Im', backend_type='Lo', path='/data/import')
+    store = LibraryPath.objects.create(
+        library=library, type='St', backend_type='Lo', path='/data/photos')
+    new_path = '/data/moved' if owner_is_staff else '/data/photos'
+    content = get_graphql_content(ApiClient(user=user).post_graphql(
+        UPDATE_SOURCE_FOLDER, {'sourceFolder': new_path, 'libraryId': str(library.id)}))
+    assert content['data']['updateSourceFolder'] == {'ok': True, 'sourceFolder': new_path}
+    store.refresh_from_db()
+    import_path.refresh_from_db()
+    assert store.path == new_path
+    assert import_path.path == '/data/import'
+
+
+def test_update_source_folder_without_a_store_row(db, data_root):
+    membership = LibraryUserFactory(user=UserFactory(is_staff=True))
+    content = get_graphql_content(ApiClient(user=membership.user).post_graphql(
+        UPDATE_SOURCE_FOLDER,
+        {'sourceFolder': '/data/moved', 'libraryId': str(membership.library.id)}))
+    assert content['data']['updateSourceFolder']['ok'] is False
+    assert not membership.library.paths.exists()
+
+
+def test_too_long_path_is_refused_before_anything_is_saved(db, data_root):
+    user, library, store = make_library(is_staff=True)
+    path = '/data/' + 'a' * 123  # one over the column size
+    message = 'Folder path is too long (maximum 128 characters)!'
+    assert_refused(user, CREATE_LIBRARY, create_input(path), message)
+    assert_refused(
+        user, UPDATE_LIBRARY, update_input(library, name='Renamed', sourceFolder=path), message)
+    assert_refused(
+        user, UPDATE_LIBRARY, update_input(library, name='Renamed', importPath=path), message)
+    assert_refused(
+        user, UPDATE_SOURCE_FOLDER, {'sourceFolder': path, 'libraryId': str(library.id)}, message)
+    assert_refused(user, PHOTO_IMPORTING, importing_input(user, library, store, path), message)
+    get_graphql_content(ApiClient(user=user).post_graphql(CREATE_LIBRARY, create_input(path[:-1])))
+
+
+@pytest.mark.parametrize('value, expected', [
+    (None, ['/data']),
+    ('  ', ['/data']),
+    (' /data , /mnt/photos ', ['/data', '/mnt/photos']),
+    (',,', ['/data']),
+])
+def test_library_path_roots_from_environment(value, expected):
+    assert parse_library_path_roots(value, '/data') == expected

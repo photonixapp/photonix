@@ -4,6 +4,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.contrib.auth import get_user_model, load_backend, login
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import Case, When, Value, IntegerField
 from django.utils import timezone
 import django_filters
@@ -15,6 +16,8 @@ from graphql_jwt.decorators import login_required
 from graphql import GraphQLError
 
 from photonix.accounts.schema import UserType
+from photonix.photos.utils.library_paths import (
+    CANNOT_CREATE_MESSAGE, require_library_admin, validate_library_path)
 from photonix.photos.utils.tasks import count_remaining_task
 from photonix.web.utils import demo_user_locked
 from .models import Library, Camera, Lens, Photo, Tag, PhotoTag, LibraryInvitation, LibraryPath, LibraryUser, PhotoFile, Task
@@ -1083,9 +1086,14 @@ class UpdateLibrarySourceFolder(graphene.Mutation):
         if libraries and demo_user_locked(user):
             raise GraphQLError('Library cannot be changed in demo mode!')
         if libraries and input.get('source_folder'):
-            library_path = libraries[0].paths.all()[0]
-            library_path.path = input.source_folder
-            library_path.save()
+            library_path = libraries[0].paths.filter(type='St').first()
+            if not library_path:
+                return UpdateLibrarySourceFolder(ok=False, source_folder=None)
+            # Resending the stored folder is not a change
+            if input.source_folder.strip() != library_path.path.strip():
+                require_library_admin(user)
+                library_path.path = validate_library_path(input.source_folder)
+                library_path.save()
             return UpdateLibrarySourceFolder(
                 ok=True,
                 source_folder=library_path.path)
@@ -1167,45 +1175,68 @@ class UpdateLibrary(graphene.Mutation):
         if demo_user_locked(user):
             raise GraphQLError('Library cannot be changed in demo mode!')
 
+        name = None
         if input.get('name') is not None:
             name = input.name.strip()
             if not name:
                 raise GraphQLError('Library name cannot be blank!')
-            library.name = name
-        for field in LIBRARY_CLASSIFICATION_FIELDS:
-            if input.get(field) is not None:
-                setattr(library, field, input.get(field))
-        library.save()
 
         store_path = library.paths.filter(type='St').first()
-        if store_path:
-            if input.get('source_folder') is not None:
-                source_folder = input.source_folder.strip()
-                if not source_folder:
-                    raise GraphQLError('Source folder cannot be blank!')
-                store_path.path = source_folder
-            if input.get('watch_photos') is not None:
-                store_path.watch_for_changes = input.watch_photos
-            store_path.save()
-
         import_path = library.paths.filter(type='Im').first()
+
+        # Work out which folder settings differ from what is stored (the form
+        # resends current values) and check them all before saving anything.
+        source_folder = None
+        if store_path and input.get('source_folder') is not None:
+            value = input.source_folder.strip()
+            if value != store_path.path.strip():
+                source_folder = value
+        new_import_path = None
         if input.get('import_path') is not None:
             value = input.import_path.strip()
-            if not value:
+            if value != (import_path.path.strip() if import_path else ''):
+                new_import_path = value
+        delete_after_import = input.get('delete_after_import')
+        delete_after_import_changed = delete_after_import is not None and (
+            delete_after_import != bool(import_path and import_path.delete_after_import))
+
+        if source_folder is not None or new_import_path is not None or delete_after_import_changed:
+            require_library_admin(user)
+        if source_folder is not None:
+            if not source_folder:
+                raise GraphQLError('Source folder cannot be blank!')
+            source_folder = validate_library_path(source_folder)
+        if new_import_path:
+            new_import_path = validate_library_path(new_import_path)
+
+        with transaction.atomic():
+            if name is not None:
+                library.name = name
+            for field in LIBRARY_CLASSIFICATION_FIELDS:
+                if input.get(field) is not None:
+                    setattr(library, field, input.get(field))
+            library.save()
+
+            if store_path:
+                if source_folder is not None:
+                    store_path.path = source_folder
+                if input.get('watch_photos') is not None:
+                    store_path.watch_for_changes = input.watch_photos
+                store_path.save()
+
+            if new_import_path == '':
                 if import_path:
                     import_path.delete()
-            elif import_path:
-                import_path.path = value
-                if input.get('delete_after_import') is not None:
-                    import_path.delete_after_import = input.delete_after_import
-                import_path.save()
-            else:
+            elif new_import_path and not import_path:
                 LibraryPath.objects.create(
-                    library=library, type='Im', backend_type='Lo', path=value,
-                    delete_after_import=bool(input.get('delete_after_import')))
-        elif input.get('delete_after_import') is not None and import_path:
-            import_path.delete_after_import = input.delete_after_import
-            import_path.save()
+                    library=library, type='Im', backend_type='Lo', path=new_import_path,
+                    delete_after_import=bool(delete_after_import))
+            elif import_path and (new_import_path or delete_after_import_changed):
+                if new_import_path:
+                    import_path.path = new_import_path
+                if delete_after_import is not None:
+                    import_path.delete_after_import = delete_after_import
+                import_path.save()
 
         return UpdateLibrary(ok=True, library_setting=library_setting_dict(library))
 
@@ -1415,27 +1446,34 @@ class CreateLibrary(graphene.Mutation):
                 raise GraphQLError('Not logged in')
         if demo_user_locked(user):
             raise GraphQLError('Library cannot be created in demo mode!')
+        require_library_admin(
+            user, onboarding=is_onboarding and not user.has_configured_image_analysis,
+            message=CANNOT_CREATE_MESSAGE)
         name = input.name.strip()
         if not name:
             raise GraphQLError('Library name cannot be blank!')
         if not input.path.strip():
             raise GraphQLError('Library path cannot be blank!')
-        library_obj = Library.objects.create(name=name)
+        path = input.path
         if input.backend_type == 'Lo':
-            library_path_obj = LibraryPath.objects.create(
-                library=library_obj, type="St",
-                backend_type=input.backend_type, path=input.path)
-        else:
-            library_path_obj = LibraryPath.objects.create(
-                library=library_obj, backend_type="S3",
-                type="St", path=input.path, url=input.get('url'),
-                s3_access_key_id=input.s3_access_key_id,
-                s3_secret_key=input.s3_secret_key)
-        if is_onboarding:
-            user.has_created_library = True
-            user.save()
-        LibraryUser.objects.create(
-            library=library_obj, user=user, owner=True)
+            path = validate_library_path(path)
+        with transaction.atomic():
+            library_obj = Library.objects.create(name=name)
+            if input.backend_type == 'Lo':
+                library_path_obj = LibraryPath.objects.create(
+                    library=library_obj, type="St",
+                    backend_type=input.backend_type, path=path)
+            else:
+                library_path_obj = LibraryPath.objects.create(
+                    library=library_obj, backend_type="S3",
+                    type="St", path=input.path, url=input.get('url'),
+                    s3_access_key_id=input.s3_access_key_id,
+                    s3_secret_key=input.s3_secret_key)
+            if is_onboarding:
+                user.has_created_library = True
+                user.save()
+            LibraryUser.objects.create(
+                library=library_obj, user=user, owner=True)
         return CreateLibrary(
             has_created_library=user.has_created_library, ok=True,
             user_id=user.id, library_id=library_obj.id,
@@ -1478,17 +1516,20 @@ class PhotoImporting(graphene.Mutation):
                 pk=input.library_path_id, library__users__user=user)
         except LibraryPath.DoesNotExist:
             raise GraphQLError('Library path not found')
-        library_path_obj.watch_for_changes = input.watch_for_changes
-        library_path_obj.save()
         if input.add_another_path:
+            require_library_admin(user, onboarding=not user.has_configured_image_analysis)
+            import_path = validate_library_path(input.import_path)
             try:
                 library = Library.objects.get(pk=input.library_id, users__user=user)
             except Library.DoesNotExist:
                 raise GraphQLError('Library not found')
+        library_path_obj.watch_for_changes = input.watch_for_changes
+        library_path_obj.save()
+        if input.add_another_path:
             LibraryPath.objects.create(
                 library=library,
                 type="Im", backend_type="Lo",
-                path=input.import_path, delete_after_import=input.delete_after_import)
+                path=import_path, delete_after_import=bool(input.delete_after_import))
         user.has_configured_importing = True
         user.save()
         return PhotoImporting(

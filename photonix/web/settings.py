@@ -182,6 +182,14 @@ if os.path.exists('/data'):
 else:
     DATA_DIR = str(Path(BASE_DIR).parent / 'data')
 
+
+def parse_library_path_roots(value, default):
+    return [root.strip() for root in (value or '').split(',') if root.strip()] or [default]
+
+
+# Folders that libraries may be pointed at through the API (comma-separated)
+LIBRARY_PATH_ROOTS = parse_library_path_roots(os.environ.get('LIBRARY_PATH_ROOTS'), DATA_DIR)
+
 CACHE_DIR = str(Path(DATA_DIR) / 'cache')
 MODEL_DIR = str(Path(DATA_DIR) / 'models')
 

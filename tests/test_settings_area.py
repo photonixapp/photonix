@@ -102,7 +102,11 @@ class TestUpdateLibrary:
         assert library.classification_face_enabled is True
         assert library.paths.get(type='St').watch_for_changes is True
 
-    def test_import_path_lifecycle(self, owner_membership, owner_client):
+    def test_import_path_lifecycle(self, owner_membership):
+        # Only site admins may change folders
+        owner_membership.user.is_staff = True
+        owner_membership.user.save()
+        owner_client = ApiClient(user=owner_membership.user)
         library = owner_membership.library
         # Create
         response = owner_client.post_graphql(UPDATE_LIBRARY, {'input': {
@@ -178,6 +182,7 @@ class TestCreateLibraryFromSettings:
         membership = LibraryUserFactory(owner=True)
         user = membership.user
         user.has_created_library = False
+        user.is_staff = True
         user.save()
         client = ApiClient(user=user)
         response = client.post_graphql(CREATE_LIBRARY, {'input': {
