@@ -9,12 +9,27 @@ from photonix.common.models import UUIDModel, VersionedModel
 from django.db import models, transaction
 
 
+SETUP_FLAGS = (
+    'has_set_personal_info', 'has_created_library', 'has_configured_importing',
+    'has_configured_image_analysis')
+
+
 class User(UUIDModel, AbstractUser):
     has_set_personal_info = models.BooleanField(default=False, help_text='User has set their personal info')
     has_created_library = models.BooleanField(default=False, help_text='User has created a library')
     has_configured_importing = models.BooleanField(default=False, help_text='User has configured photo importing')
     has_configured_image_analysis = models.BooleanField(default=False, help_text='User has configured image analysis')
     avatar_updated_at = models.DateTimeField(blank=True, null=True, help_text='When the avatar image was last uploaded (null means no avatar)')
+
+    @classmethod
+    def setup_finished(cls):
+        """Whether the install's first-run setup is over: any account finished it."""
+        return cls.objects.filter(**dict.fromkeys(SETUP_FLAGS, True)).exists()
+
+    def mark_setup_finished(self):
+        """For accounts that never go through the wizard. The caller saves."""
+        for flag in SETUP_FLAGS:
+            setattr(self, flag, True)
 
     def save(self, **kwargs):
         """Storing a new password ends the user's existing sessions.

@@ -53,6 +53,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    // StrictMode runs this twice; only the run that wasn't cleaned up applies
+    let cancelled = false
+
     async function initAuth() {
       const existingRefreshToken = Cookies.get('refreshToken')
 
@@ -63,6 +66,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       setSessionActive(true)
       const result = await performTokenRefresh()
+      if (cancelled) return
 
       if (result && typeof result === 'object') {
         setUser(result)
@@ -75,6 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     initAuth()
     return () => {
+      cancelled = true
       cancelTokenRefresh()
       disableVisibilityRefresh()
     }
@@ -160,9 +165,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  // For tokens issued some other way than by login(), at the end of setup
+  const signInWithTokens = useCallback((token: string, refreshToken: string) => {
+    const payload = JSON.parse(atob(token.split('.')[1]))
+    setAccessToken(token, payload.exp)
+    setSessionActive(true)
+    setRefreshTokenCookie(refreshToken)
+    scheduleTokenRefresh()
+    enableVisibilityRefresh()
+    setUser({ username: payload.username })
+    setIsAuthenticated(true)
+  }, [])
+
   const value = useMemo(
-    () => ({ user, isLoading, isAuthenticated, login, logout, refreshUser }),
-    [user, isLoading, isAuthenticated, login, logout, refreshUser]
+    () => ({ user, isLoading, isAuthenticated, login, logout, refreshUser, signInWithTokens }),
+    [user, isLoading, isAuthenticated, login, logout, refreshUser, signInWithTokens]
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
