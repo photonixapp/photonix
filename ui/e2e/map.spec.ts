@@ -60,7 +60,8 @@ async function overrideMapTiles(page: Page, url: string, attribution: string) {
 
 async function openMap(page: Page) {
   await login(page)
-  await page.goto('/map')
+  // Not page.goto: reloading right after signing in can sign the user out (#532)
+  await page.getByRole('link', { name: 'Map', exact: true }).click()
   await expect(page.getByTestId('map-page')).toBeVisible({ timeout: 10000 })
 }
 
