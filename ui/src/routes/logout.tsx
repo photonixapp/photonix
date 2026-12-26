@@ -12,7 +12,12 @@ function LogoutPage() {
 
   useEffect(() => {
     logout().then(() => {
-      setTimeout(() => void navigate({ to: '/login', search: { next: '/' } }), 1500)
+      setTimeout(
+        // Replaces this entry, so that Back can't sign the next session out
+        () =>
+          void navigate({ to: '/login', search: { next: '/' }, replace: true }),
+        1500
+      )
     })
   }, [logout, navigate])
 

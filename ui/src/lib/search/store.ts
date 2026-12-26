@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { MAX_FILTERS } from './constants'
 import type { SearchState, SelectedFilter } from './types'
 
 export const useSearchStore = create<SearchState>()((set) => ({
@@ -19,7 +20,10 @@ export const useSearchStore = create<SearchState>()((set) => ({
   addFilter: (filter: SelectedFilter) =>
     set((state) => {
       // Prevent duplicates
-      if (state.selectedFilters.some((f) => f.id === filter.id)) {
+      if (
+        state.selectedFilters.length >= MAX_FILTERS ||
+        state.selectedFilters.some((f) => f.id === filter.id)
+      ) {
         return state
       }
       return { selectedFilters: [...state.selectedFilters, filter] }
