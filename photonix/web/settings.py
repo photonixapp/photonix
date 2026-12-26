@@ -218,6 +218,11 @@ PHOTO_RAW_PROCESSED_DIR = '/data/raw-photos-processed'
 
 MODEL_INFO_URL = 'https://photonix.org/models.json'
 
+# Map background. A URL containing {z} is a raster tile template, anything else
+# is a MapLibre style URL. Blank means the frontend's default (OpenFreeMap).
+MAP_TILES_URL = os.environ.get('MAP_TILES_URL', '').strip()
+MAP_TILES_ATTRIBUTION = os.environ.get('MAP_TILES_ATTRIBUTION', '').strip()
+
 # Classifier model lifecycle management
 CLASSIFIER_IDLE_TIMEOUT_SECONDS = int(os.environ.get('CLASSIFIER_IDLE_TIMEOUT', 300))  # 5 min
 CLASSIFIER_WATCHDOG_INTERVAL_SECONDS = int(os.environ.get('CLASSIFIER_WATCHDOG_INTERVAL', 15))

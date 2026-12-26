@@ -123,6 +123,8 @@ class Environment(graphene.ObjectType):
     sample_data = graphene.Boolean()
     first_run = graphene.Boolean()
     analysis_disabled = graphene.Boolean(required=True)
+    map_tiles_url = graphene.String(required=True)
+    map_tiles_attribution = graphene.String(required=True)
     form = graphene.String()
     user_id = graphene.ID()
     library_id = graphene.ID()
@@ -163,35 +165,35 @@ class Query(graphene.ObjectType):
         analysis_disabled = (os.environ.get('CLASSIFICATION_DISABLED') == '1' and
                              demo_mode_enabled() and not is_dev_environment())
 
+        common = {
+            'demo': demo,
+            'sample_data': sample_data,
+            'analysis_disabled': analysis_disabled,
+            'map_tiles_url': settings.MAP_TILES_URL,
+            'map_tiles_attribution': settings.MAP_TILES_ATTRIBUTION,
+        }
+
         if user and user.has_set_personal_info and \
             user.has_created_library and user.has_configured_importing and \
                 user.has_configured_image_analysis:
             return {
-                'demo': demo,
-                'sample_data': sample_data,
-                'analysis_disabled': analysis_disabled,
+                **common,
                 'first_run': False,
             }
         else:
             if not user or not user.is_authenticated:
                 return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
+                    **common,
                     'first_run': True,
                     'form': 'has_set_personal_info'}
             if not user.has_created_library:
                 return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
+                    **common,
                     'first_run': True,
                     'form': 'has_created_library', 'user_id': user.id}
             if not user.has_configured_importing:
                 return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
+                    **common,
                     'first_run': True,
                     'form': 'has_configured_importing', 'user_id': user.id,
                     'library_id': Library.objects.filter(users__user=user)[0].id,
@@ -199,9 +201,7 @@ class Query(graphene.ObjectType):
                 }
             if not user.has_configured_image_analysis:
                 return {
-                    'demo': demo,
-                    'sample_data': sample_data,
-                    'analysis_disabled': analysis_disabled,
+                    **common,
                     'first_run': True,
                     'form': 'has_configured_image_analysis', 'user_id': user.id,
                     'library_id': Library.objects.filter(users__user=user)[0].id,
