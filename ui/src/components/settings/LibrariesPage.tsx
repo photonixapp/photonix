@@ -8,6 +8,7 @@ import { Button, Input } from '../ui'
 import { SettingsCard } from './SettingsCard'
 import { GET_ALL_LIBRARIES } from '../../lib/libraries'
 import { CREATE_LIBRARY } from '../../lib/settings/graphql'
+import { GET_PROFILE } from '../../lib/auth/graphql'
 import { getErrorMessage } from '../../lib/onboarding'
 import { addToast } from '../../lib/ui/store'
 
@@ -21,6 +22,8 @@ export function LibrariesPage() {
   const { data, refetch } = useQuery(GET_ALL_LIBRARIES, {
     fetchPolicy: 'cache-and-network',
   })
+  const { data: profileData } = useQuery(GET_PROFILE)
+  const isStaff = !!profileData?.profile?.isStaff
   const [createLibrary, { loading: creating }] = useMutation(CREATE_LIBRARY)
   const [showCreateForm, setShowCreateForm] = useState(false)
 
@@ -74,74 +77,76 @@ export function LibrariesPage() {
         </ul>
       </SettingsCard>
 
-      <SettingsCard
-        title="New library"
-        description="Create another library with its own photos, members and settings."
-        data-testid="new-library-card"
-      >
-        {!showCreateForm ? (
-          <Button
-            type="button"
-            onClick={() => setShowCreateForm(true)}
-            data-testid="new-library-button"
-          >
-            New library
-          </Button>
-        ) : (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              form.handleSubmit()
-            }}
-            className="space-y-4"
-          >
-            <form.Field name="name">
-              {(field) => (
-                <Input
-                  label="Library name"
-                  name={field.name}
-                  value={field.state.value}
-                  onChange={(e) => field.handleChange(e.target.value)}
-                  onBlur={field.handleBlur}
-                  error={getErrorMessage(field.state.meta.errors)}
-                  data-testid="new-library-name-input"
-                />
-              )}
-            </form.Field>
-            <form.Field name="path">
-              {(field) => (
-                <Input
-                  label="Base path"
-                  name={field.name}
-                  value={field.state.value}
-                  onChange={(e) => field.handleChange(e.target.value)}
-                  onBlur={field.handleBlur}
-                  error={getErrorMessage(field.state.meta.errors)}
-                  hint="Where photos for this library are stored on the server"
-                  data-testid="new-library-path-input"
-                />
-              )}
-            </form.Field>
-            <div className="flex justify-end gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={() => setShowCreateForm(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                isLoading={creating}
-                data-testid="new-library-save"
-              >
-                Create library
-              </Button>
-            </div>
-          </form>
-        )}
-      </SettingsCard>
+      {isStaff && (
+        <SettingsCard
+          title="New library"
+          description="Create another library with its own photos, members and settings."
+          data-testid="new-library-card"
+        >
+          {!showCreateForm ? (
+            <Button
+              type="button"
+              onClick={() => setShowCreateForm(true)}
+              data-testid="new-library-button"
+            >
+              New library
+            </Button>
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                form.handleSubmit()
+              }}
+              className="space-y-4"
+            >
+              <form.Field name="name">
+                {(field) => (
+                  <Input
+                    label="Library name"
+                    name={field.name}
+                    value={field.state.value}
+                    onChange={(e) => field.handleChange(e.target.value)}
+                    onBlur={field.handleBlur}
+                    error={getErrorMessage(field.state.meta.errors)}
+                    data-testid="new-library-name-input"
+                  />
+                )}
+              </form.Field>
+              <form.Field name="path">
+                {(field) => (
+                  <Input
+                    label="Base path"
+                    name={field.name}
+                    value={field.state.value}
+                    onChange={(e) => field.handleChange(e.target.value)}
+                    onBlur={field.handleBlur}
+                    error={getErrorMessage(field.state.meta.errors)}
+                    hint="Where photos for this library are stored on the server"
+                    data-testid="new-library-path-input"
+                  />
+                )}
+              </form.Field>
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setShowCreateForm(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  isLoading={creating}
+                  data-testid="new-library-save"
+                >
+                  Create library
+                </Button>
+              </div>
+            </form>
+          )}
+        </SettingsCard>
+      )}
     </>
   )
 }

@@ -1,5 +1,5 @@
-from django.db.models import Case, When, Value, IntegerField
-from photonix.photos.models import Tag
+from django.db.models import Case, Exists, IntegerField, OuterRef, Value, When
+from photonix.photos.models import PhotoTag, Tag
 import datetime
 import re
 
@@ -159,21 +159,24 @@ def filter_photos_queryset(filters, queryset, library_id=None):
                 )
 
     # Sort so Photos with most matching tags show first
+    # The id breaks ties so that pages can't overlap when taken_at is equal
+    ordering = ['-taken_at', '-id']
     if selected_tag_id and (not library_id):
         # TODO: Create a score that combines number of matching tags with significance of tags
         # queryset.order_by('-photo_tags__significance')
-        queryset = (
-            queryset.annotate(
-                selected_tag=Case(
-                    When(photo_tags__tag__id=selected_tag_id, then=Value(1)),
-                    default=Value(2),
-                    output_field=IntegerField(),
-                )
+        # Must be one value per photo: comparing the joined photo_tags rows
+        # makes them differ, so distinct() would keep a photo twice
+        queryset = queryset.annotate(
+            selected_tag=Case(
+                When(Exists(PhotoTag.objects.filter(
+                    photo=OuterRef('pk'), tag__id=selected_tag_id)), then=Value(1)),
+                default=Value(2),
+                output_field=IntegerField(),
             )
-            .order_by('selected_tag', '-taken_at')
         )
+        ordering.insert(0, 'selected_tag')
 
-    return queryset.distinct()
+    return queryset.order_by(*ordering).distinct()
 
 
 def sort_photos_exposure(exposure_value):

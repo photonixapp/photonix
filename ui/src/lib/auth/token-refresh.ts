@@ -14,6 +14,10 @@ let visibilityListenerActive = false
 // Guards against a refresh that was in flight when the user logged out
 // re-establishing the session with the rotated token.
 let sessionActive = false
+// While a password change is running, the stored refresh token is about to be
+// revoked, so no refresh may start.
+let refreshPaused = false
+const refreshesInFlight = new Set<Promise<User | false>>()
 
 export function setSessionActive(active: boolean): void {
   sessionActive = active
@@ -23,7 +27,16 @@ export function setAuthFailureCallback(callback: () => void): void {
   onAuthFailure = callback
 }
 
+export function setRefreshTokenCookie(token: string): void {
+  Cookies.set('refreshToken', token, {
+    expires: 365,
+    sameSite: 'strict',
+    secure: window.location.protocol === 'https:',
+  })
+}
+
 export function scheduleTokenRefresh(delayMs?: number): void {
+  if (refreshPaused) return
   if (refreshTimeout) clearTimeout(refreshTimeout)
   const delay = delayMs ?? DEFAULT_REFRESH_INTERVAL
   refreshTimeout = setTimeout(performTokenRefresh, delay)
@@ -36,7 +49,34 @@ export function cancelTokenRefresh(): void {
   }
 }
 
+/** Hold off refreshes for a password change. Waits for any already in flight,
+ * whose response would otherwise overwrite or remove the replacement token.
+ * Always follow with resumeTokenRefresh(). */
+export async function pauseTokenRefresh(): Promise<void> {
+  refreshPaused = true
+  cancelTokenRefresh()
+  await Promise.allSettled(refreshesInFlight)
+}
+
+/** Resume after pauseTokenRefresh(). Pass the replacement token if the server
+ * issued one; otherwise the stored token stays in use. */
+export async function resumeTokenRefresh(
+  replacementToken?: string | null
+): Promise<void> {
+  refreshPaused = false
+  // The user logged out in the meantime; don't re-create that session.
+  if (!sessionActive) return
+
+  if (replacementToken) {
+    setRefreshTokenCookie(replacementToken)
+    await performTokenRefresh()
+  } else {
+    scheduleTokenRefresh()
+  }
+}
+
 function handleVisibilityChange(): void {
+  if (refreshPaused) return
   if (document.visibilityState !== 'visible') return
 
   const refreshToken = Cookies.get('refreshToken')
@@ -63,7 +103,15 @@ export function disableVisibilityRefresh(): void {
   visibilityListenerActive = false
 }
 
-export async function performTokenRefresh(): Promise<User | false> {
+export function performTokenRefresh(): Promise<User | false> {
+  const refresh = requestTokenRefresh().finally(() =>
+    refreshesInFlight.delete(refresh)
+  )
+  refreshesInFlight.add(refresh)
+  return refresh
+}
+
+async function requestTokenRefresh(): Promise<User | false> {
   const refreshTokenValue = Cookies.get('refreshToken')
 
   if (!refreshTokenValue) {
@@ -88,11 +136,7 @@ export async function performTokenRefresh(): Promise<User | false> {
 
       setAccessToken(token, payload.exp)
 
-      Cookies.set('refreshToken', newRefreshToken, {
-        expires: 365,
-        sameSite: 'strict',
-        secure: window.location.protocol === 'https:',
-      })
+      setRefreshTokenCookie(newRefreshToken)
 
       const nextRefreshDelay = payload.exp * 1000 - Date.now() - TOKEN_EXPIRY_PREEMPT
       scheduleTokenRefresh(Math.max(nextRefreshDelay, DEFAULT_REFRESH_INTERVAL))
