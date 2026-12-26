@@ -6,6 +6,7 @@ import { GET_PHOTO, GET_PHOTOS_AROUND } from '../../../lib/photos/detail-graphql
 import { usePhotoFilters } from '../../../lib/search'
 import { usePhotoListStore } from '../../../lib/photos/photo-list-store'
 import { PhotoDetailView } from '../../../components/photo-detail'
+import { TrashedPhoto } from '../../../components/trash/TrashedPhoto'
 import type { PhotoDetail } from '../../../lib/photos/detail-types'
 
 export const Route = createFileRoute('/_authenticated/photo/$id')({
@@ -54,14 +55,23 @@ function PhotoDetailPage() {
 
   // Fetch photo details - skip if we already have a photo loaded and this is a carousel navigation
   // (the carousel handles showing the correct photo, we just need the initial photo data)
-  const shouldSkipFetch = displayedPhotoRef.current !== null && isInPhotoList
+  // A photo in Trash stays watched, so that restoring it shows it
+  const shouldSkipFetch =
+    displayedPhotoRef.current !== null &&
+    !displayedPhotoRef.current.deleted &&
+    isInPhotoList
   const { data, loading, error } = useQuery(GET_PHOTO, {
     variables: { id },
     skip: shouldSkipFetch,
   })
 
   // Update the displayed photo when we get new data
-  if (data?.photo && data.photo.id !== displayedPhotoRef.current?.id) {
+  // (not when it is deleted while showing: the viewer is closing then)
+  if (
+    data?.photo &&
+    (data.photo.id !== displayedPhotoRef.current?.id ||
+      (displayedPhotoRef.current.deleted && !data.photo.deleted))
+  ) {
     displayedPhotoRef.current = data.photo
   }
 
@@ -93,6 +103,10 @@ function PhotoDetailPage() {
         <div className="text-white/60">Photo not found</div>
       </div>
     )
+  }
+
+  if (photoToDisplay.deleted) {
+    return <TrashedPhoto photoId={photoToDisplay.id} />
   }
 
   return <PhotoDetailView photo={photoToDisplay} />

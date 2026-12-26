@@ -18,11 +18,9 @@ export function Tabs() {
   const clearAll = useSearchStore((s) => s.clearAll)
   const mode = useSearchStore((s) => s.mode)
 
-  const activeIndex = Math.max(
-    0,
-    TABS.findIndex((t) =>
-      t.to === '/' ? pathname === '/' : pathname.startsWith(t.to)
-    )
+  // -1 on pages outside the tabs (Trash)
+  const activeIndex = TABS.findIndex((t) =>
+    t.to === '/' ? pathname === '/' : pathname.startsWith(t.to)
   )
 
   return (
@@ -33,6 +31,7 @@ export function Tabs() {
       <div className="relative flex h-11 overflow-hidden rounded-full bg-[rgba(50,50,50,0.9)] shadow-[0_4px_8px_1px_rgba(0,0,0,0.3)]">
         {/* Sliding highlight */}
         <div
+          hidden={activeIndex < 0}
           className="absolute inset-y-0 rounded-full bg-[#ddd] transition-[left] duration-200 ease-in-out"
           style={{
             width: `${100 / TABS.length}%`,

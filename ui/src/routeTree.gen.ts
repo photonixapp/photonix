@@ -25,6 +25,7 @@ import { Route as OnboardingStep4RouteImport } from './routes/onboarding/step4'
 import { Route as OnboardingStep5RouteImport } from './routes/onboarding/step5'
 import { Route as AuthenticatedBrowseIndexRouteImport } from './routes/_authenticated/_browse/index'
 import { Route as AuthenticatedBrowseMapRouteImport } from './routes/_authenticated/_browse/map'
+import { Route as AuthenticatedBrowseTrashRouteImport } from './routes/_authenticated/_browse/trash'
 import { Route as AuthenticatedPhotoIdRouteImport } from './routes/_authenticated/photo/$id'
 import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
 import { Route as AuthenticatedSettingsAccountRouteImport } from './routes/_authenticated/settings/account'
@@ -113,6 +114,12 @@ const AuthenticatedBrowseMapRoute = AuthenticatedBrowseMapRouteImport.update({
   path: '/map',
   getParentRoute: () => AuthenticatedBrowseRoute,
 } as any)
+const AuthenticatedBrowseTrashRoute =
+  AuthenticatedBrowseTrashRouteImport.update({
+    id: '/trash',
+    path: '/trash',
+    getParentRoute: () => AuthenticatedBrowseRoute,
+  } as any)
 const AuthenticatedPhotoIdRoute = AuthenticatedPhotoIdRouteImport.update({
   id: '/photo/$id',
   path: '/photo/$id',
@@ -176,6 +183,7 @@ export interface FileRoutesByFullPath {
   '/onboarding/step5': typeof OnboardingStep5Route
   '/onboarding/': typeof OnboardingIndexRoute
   '/map': typeof AuthenticatedBrowseMapRoute
+  '/trash': typeof AuthenticatedBrowseTrashRoute
   '/photo/$id': typeof AuthenticatedPhotoIdRoute
   '/settings/account': typeof AuthenticatedSettingsAccountRoute
   '/settings/users': typeof AuthenticatedSettingsUsersRoute
@@ -198,6 +206,7 @@ export interface FileRoutesByTo {
   '/onboarding/step5': typeof OnboardingStep5Route
   '/onboarding': typeof OnboardingIndexRoute
   '/map': typeof AuthenticatedBrowseMapRoute
+  '/trash': typeof AuthenticatedBrowseTrashRoute
   '/photo/$id': typeof AuthenticatedPhotoIdRoute
   '/settings/account': typeof AuthenticatedSettingsAccountRoute
   '/settings/users': typeof AuthenticatedSettingsUsersRoute
@@ -224,6 +233,7 @@ export interface FileRoutesById {
   '/onboarding/step5': typeof OnboardingStep5Route
   '/onboarding/': typeof OnboardingIndexRoute
   '/_authenticated/_browse/map': typeof AuthenticatedBrowseMapRoute
+  '/_authenticated/_browse/trash': typeof AuthenticatedBrowseTrashRoute
   '/_authenticated/photo/$id': typeof AuthenticatedPhotoIdRoute
   '/_authenticated/settings/account': typeof AuthenticatedSettingsAccountRoute
   '/_authenticated/settings/users': typeof AuthenticatedSettingsUsersRoute
@@ -251,6 +261,7 @@ export interface FileRouteTypes {
     | '/onboarding/step5'
     | '/onboarding/'
     | '/map'
+    | '/trash'
     | '/photo/$id'
     | '/settings/account'
     | '/settings/users'
@@ -273,6 +284,7 @@ export interface FileRouteTypes {
     | '/onboarding/step5'
     | '/onboarding'
     | '/map'
+    | '/trash'
     | '/photo/$id'
     | '/settings/account'
     | '/settings/users'
@@ -298,6 +310,7 @@ export interface FileRouteTypes {
     | '/onboarding/step5'
     | '/onboarding/'
     | '/_authenticated/_browse/map'
+    | '/_authenticated/_browse/trash'
     | '/_authenticated/photo/$id'
     | '/_authenticated/settings/account'
     | '/_authenticated/settings/users'
@@ -431,6 +444,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedBrowseMapRouteImport
       parentRoute: typeof AuthenticatedBrowseRoute
     }
+    '/_authenticated/_browse/trash': {
+      id: '/_authenticated/_browse/trash'
+      path: '/trash'
+      fullPath: '/trash'
+      preLoaderRoute: typeof AuthenticatedBrowseTrashRouteImport
+      parentRoute: typeof AuthenticatedBrowseRoute
+    }
     '/_authenticated/photo/$id': {
       id: '/_authenticated/photo/$id'
       path: '/photo/$id'
@@ -492,6 +512,7 @@ declare module '@tanstack/react-router' {
 
 interface AuthenticatedBrowseRouteChildren {
   AuthenticatedBrowseMapRoute: typeof AuthenticatedBrowseMapRoute
+  AuthenticatedBrowseTrashRoute: typeof AuthenticatedBrowseTrashRoute
   AuthenticatedBrowseIndexRoute: typeof AuthenticatedBrowseIndexRoute
   AuthenticatedBrowseAlbumsAlbumIdRoute: typeof AuthenticatedBrowseAlbumsAlbumIdRoute
   AuthenticatedBrowseAlbumsIndexRoute: typeof AuthenticatedBrowseAlbumsIndexRoute
@@ -499,6 +520,7 @@ interface AuthenticatedBrowseRouteChildren {
 
 const AuthenticatedBrowseRouteChildren: AuthenticatedBrowseRouteChildren = {
   AuthenticatedBrowseMapRoute: AuthenticatedBrowseMapRoute,
+  AuthenticatedBrowseTrashRoute: AuthenticatedBrowseTrashRoute,
   AuthenticatedBrowseIndexRoute: AuthenticatedBrowseIndexRoute,
   AuthenticatedBrowseAlbumsAlbumIdRoute: AuthenticatedBrowseAlbumsAlbumIdRoute,
   AuthenticatedBrowseAlbumsIndexRoute: AuthenticatedBrowseAlbumsIndexRoute,

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Plus, Tag, FolderPlus, FolderMinus, Trash2, X } from 'lucide-react'
 
 interface FabAction {
@@ -32,6 +32,7 @@ export function FabMenu({
   onClear,
 }: FabMenuProps) {
   const [open, setOpen] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
 
   const actions: FabAction[] = [
     { key: 'tag', label: 'Add tag', icon: Tag, onClick: onAddTag },
@@ -51,6 +52,8 @@ export function FabMenu({
 
   const runAction = (fn: () => void) => {
     setOpen(false)
+    // The action's button goes away: a dialog it opens returns focus here
+    toggle.current?.focus()
     fn()
   }
 
@@ -92,6 +95,7 @@ export function FabMenu({
           <X className="h-5 w-5" />
         </button>
         <button
+          ref={toggle}
           onClick={() => setOpen((v) => !v)}
           className="flex h-14 w-14 items-center justify-center rounded-full bg-teal-600 text-white shadow-lg transition-transform hover:bg-teal-700"
           aria-label="Batch actions"

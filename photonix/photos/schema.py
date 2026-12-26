@@ -20,7 +20,7 @@ from photonix.photos.utils.library_paths import (
     CANNOT_CREATE_MESSAGE, require_library_admin, validate_library_path)
 from photonix.photos.utils.tasks import count_remaining_task
 from photonix.web.utils import demo_user_locked
-from .models import Library, Camera, Lens, Photo, Tag, PhotoTag, LibraryInvitation, LibraryPath, LibraryUser, PhotoFile, Task
+from .models import Library, Camera, Lens, Photo, Tag, PhotoTag, LibraryInvitation, LibraryPath, LibraryUser, PhotoFile, PhotoEmbedding, Task
 from photonix.photos.utils.filter_photos import filter_photos_queryset, sort_photos_exposure
 from photonix.photos.utils.metadata import PhotoMetadata
 from django.db.models.functions import Lower
@@ -331,12 +331,11 @@ class TagNode(DjangoObjectType):
         interfaces = (CustomNode, PhotoInterface)
 
     def resolve_photos_count(self, info):
-        return self.photo_tags.count()
+        return self.photo_tags.filter(photo__deleted=False).count()
 
     def resolve_cover_image(self, info):
-        if self.photo_tags.count():
-            return self.photo_tags.order_by('-photo__taken_at')[0].photo
-        return None
+        photo_tag = self.photo_tags.filter(photo__deleted=False).order_by('-photo__taken_at').first()
+        return photo_tag.photo if photo_tag else None
 
 class TaskType(graphene.ObjectType):
     """Different type of tasks."""
@@ -384,6 +383,9 @@ class Query(graphene.ObjectType):
     photo = graphene.Field(PhotoNode, id=graphene.UUID())
     all_photos = DjangoFilterConnectionField(PhotoNode, filterset_class=PhotoFilter, max_limit=None)
     map_photos = DjangoFilterConnectionField(PhotoNode, filterset_class=PhotoFilter)
+    trashed_photos = DjangoFilterConnectionField(
+        PhotoNode, filterset_class=PhotoFilter, library_id=graphene.UUID(required=True),
+        description="A library's deleted photos, most recently deleted first")
     semantic_search_photos = graphene.List(
         SemanticSearchResult,
         library_id=graphene.UUID(required=True),
@@ -511,6 +513,14 @@ class Query(graphene.ObjectType):
     def resolve_map_photos(self, info, **kwargs):
         user = info.context.user
         return Photo.objects.filter(library__users__user=user, deleted=False).exclude(latitude__isnull=True, longitude__isnull=True)
+
+    @login_required
+    def resolve_trashed_photos(self, info, **kwargs):
+        user = info.context.user
+        # updated_at is set on deletion (see SetPhotosDeleted)
+        return Photo.objects.filter(
+            library__users__user=user, library__id=kwargs.get('library_id'), deleted=True,
+        ).order_by('-updated_at', '-id')
 
     @login_required
     def resolve_semantic_search_photos(self, info, **kwargs):
@@ -1740,17 +1750,22 @@ class BlockFaceTag(graphene.Mutation):
         """Input arguments which will pass from frontend."""
 
         photo_tag_id = graphene.ID()
+        blocked = graphene.Boolean(default_value=True, description='False undoes a rejection')
 
     ok = graphene.Boolean()
 
     @staticmethod
     @login_required
-    def mutate(self, info, photo_tag_id=None, new_name=None):
+    def mutate(self, info, photo_tag_id=None, blocked=True):
         """Mutation to block a face 'F' type photoTag."""
         photo_tag = PhotoTag.objects.for_user(info.context.user).get(id=photo_tag_id)
-        photo_tag.deleted = True
+        # A late Undo mustn't wipe a name confirmed since the rejection
+        if not blocked and not photo_tag.deleted:
+            return BlockFaceTag(ok=True)
+        photo_tag.deleted = blocked
         photo_tag.verified = False
-        photo_tag.confidence = 0
+        # Face detection stores its score as both confidence and significance
+        photo_tag.confidence = 0 if blocked else photo_tag.significance or 0
         photo_tag.save()
         return BlockFaceTag(ok=True)
 
@@ -1809,24 +1824,32 @@ class AssignTagToPhotos(graphene.Mutation):
 
 
 class SetPhotosDeleted(graphene.Mutation):
-    """Set delete field true for a photo objects."""
+    """Move photos to Trash, or restore them. Files are never touched."""
 
     class Arguments:
         """Input arguments which will pass from frontend."""
 
         photo_ids = graphene.String()
+        deleted = graphene.Boolean(default_value=True, description='False restores from Trash')
 
     ok = graphene.Boolean()
 
     @staticmethod
     @login_required
-    def mutate(self, info, photo_ids):
-        """Mutation to set delete field true for a photo objects."""
+    def mutate(self, info, photo_ids, deleted=True):
+        """Mutation to set the delete field of photo objects."""
         try:
-            photo_list = Photo.objects.for_user(info.context.user).filter(id__in=photo_ids.split(','))
-            for photo in photo_list:
-                photo.deleted = True
-                photo.save() 
+            photos = Photo.objects.for_user(info.context.user).filter(id__in=photo_ids.split(','))
+            if not photos.exists():
+                return SetPhotosDeleted(ok=False)
+            ids = list(photos.exclude(deleted=deleted).values_list('id', flat=True))
+            now = timezone.now()
+            # updated_at orders the Trash
+            Photo.objects.filter(id__in=ids).update(deleted=deleted, updated_at=now)
+            if not deleted:
+                # A CLIP index built while they were deleted lacks them. Search
+                # scans embeddings newer than the index, so mark these as such.
+                PhotoEmbedding.objects.filter(photo_id__in=ids).update(updated_at=now)
             return SetPhotosDeleted(ok=True)
         except Exception as e:
             raise GraphQLError("Something Went wrong!")
@@ -1854,7 +1877,7 @@ class RemovePhotosFromAlbum(graphene.Mutation):
                 photo_tag.delete()
             return RemovePhotosFromAlbum(
                 ok=True,
-                album_empty=not PhotoTag.objects.filter(tag_id=album_id).exists())
+                album_empty=not PhotoTag.objects.filter(tag_id=album_id, photo__deleted=False).exists())
         except Exception as e:
             raise GraphQLError("Something Went wrong!")
 

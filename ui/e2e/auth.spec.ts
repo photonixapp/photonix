@@ -198,9 +198,12 @@ test.describe.serial('Authentication Flow', () => {
     await expect.poll(() => refreshCookie(context)).not.toBe(stored)
     expect(refreshes.sent).toBe(2)
 
-    // So is the scheduled refresh
+    // So is the scheduled refresh. Its answer is waited for too, or the test
+    // could end with the request still under way
+    const renewed = await refreshCookie(context)
     await page.clock.fastForward(10 * 1000)
-    await expect.poll(() => refreshes.sent).toBe(3)
+    await expect.poll(() => refreshCookie(context)).not.toBe(renewed)
+    expect(refreshes.sent).toBe(3)
   })
 
   for (const locks of [true, false]) {

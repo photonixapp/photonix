@@ -371,9 +371,9 @@ test.describe('Browse state', () => {
     const url = page.url()
     const top = await scrollToPhoto(page, 150)
     await openPhoto(page, 150)
-    page.on('dialog', (dialog) => dialog.accept())
     try {
       await page.getByTestId('delete-photo').click()
+      await page.getByTestId('confirm-delete-button').click()
       await expect(page).toHaveURL(url)
       await expect(thumbnail(page, 151)).toBeAttached()
       await expect(thumbnail(page, 150)).toHaveCount(0)

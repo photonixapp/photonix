@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { useMutation } from '@apollo/client/react'
+import { useMutation, useApolloClient } from '@apollo/client/react'
 import { Edit2, X, Check } from 'lucide-react'
 import {
   EDIT_FACE_TAG,
@@ -342,6 +342,34 @@ export function BoundingBoxes({
     [editFaceTag, onRefetch]
   )
 
+  // Undo can be clicked after moving on to another photo, so it must reload
+  // whichever one is showing by then
+  const client = useApolloClient()
+  const latestRefetch = useRef(onRefetch)
+  useEffect(() => {
+    latestRefetch.current = onRefetch
+  }, [onRefetch])
+
+  const unblock = useCallback(
+    async (tagId: string) => {
+      try {
+        const result = await blockFaceTag({
+          variables: { photoTagId: tagId, blocked: false },
+        })
+        if (!result.data?.blockFaceTag?.ok) throw new Error('not restored')
+        client.cache.modify({
+          id: client.cache.identify({ __typename: 'PhotoTagType', id: tagId }),
+          fields: { deleted: () => false },
+        })
+        latestRefetch.current?.()
+      } catch (e) {
+        console.error('Failed to restore face tag:', e)
+        addToast("Couldn't restore face tag")
+      }
+    },
+    [blockFaceTag, client]
+  )
+
   const handleBlock = useCallback(
     async (tagId: string) => {
       try {
@@ -350,6 +378,10 @@ export function BoundingBoxes({
         })
         if (result.data?.blockFaceTag?.ok) {
           onRefetch?.()
+          addToast('Face tag rejected', 'success', {
+            label: 'Undo',
+            onClick: () => unblock(tagId),
+          })
         } else {
           addToast("Couldn't reject face tag")
         }
@@ -358,7 +390,7 @@ export function BoundingBoxes({
         addToast("Couldn't reject face tag")
       }
     },
-    [blockFaceTag, onRefetch]
+    [blockFaceTag, onRefetch, unblock]
   )
 
   const handleVerify = useCallback(

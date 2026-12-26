@@ -1,4 +1,10 @@
-import { useCallback, useMemo, useState, useEffect } from 'react'
+import {
+  startTransition,
+  useCallback,
+  useMemo,
+  useState,
+  useEffect,
+} from 'react'
 import { useQuery, useApolloClient } from '@apollo/client/react'
 import { useNavigate } from '@tanstack/react-router'
 import { Thumbnail } from './Thumbnail'
@@ -7,6 +13,7 @@ import { AddTagModal } from './AddTagModal'
 import { useKeyboardSelection } from './hooks/useKeyboardSelection'
 import { useInfiniteScroll } from './hooks/useInfiniteScroll'
 import { useLibrariesStore } from '../../lib/libraries'
+import { useStableCallback } from '../../lib/use-stable-callback'
 import { useScrollRestoration } from '../../lib/scroll-restoration'
 import { usePhotoFilters, useSearchStore } from '../../lib/search'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
@@ -16,12 +23,14 @@ import {
   PHOTOS_PER_PAGE,
   SEMANTIC_SEARCH_PHOTOS,
 } from '../../lib/photos/graphql'
-import { SET_PHOTOS_DELETED } from '../../lib/photos/batch-graphql'
+import { deletePhotos } from '../../lib/photos/deletion'
+import { loadPage } from '../../lib/photos/list-queue'
+import { ConfirmDeleteDialog } from '../ui/ConfirmDeleteDialog'
 import {
   ASSIGN_TAG_TO_PHOTOS,
   REMOVE_PHOTOS_FROM_ALBUM,
 } from '../../lib/albums/graphql'
-import type { ThumbnailPhoto, PhotoEdge, AllPhotosResponse } from '../../lib/photos/types'
+import type { ThumbnailPhoto, PhotoEdge } from '../../lib/photos/types'
 
 // Cap on how many semantic-search results to fetch and render at once. The
 // query is un-paginated, so this bounds the single request.
@@ -47,18 +56,21 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
 
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null)
-  const [batchModal, setBatchModal] = useState<'tag' | 'album' | null>(null)
+  const [batchModal, setBatchModal] = useState<
+    'tag' | 'album' | 'delete' | null
+  >(null)
 
-  const { data, loading, fetchMore, refetch } = useQuery(GET_PHOTOS, {
+  const { data, loading, refetch } = useQuery(GET_PHOTOS, {
     variables: { filters, first: PHOTOS_PER_PAGE },
     skip: !filters.includes('library_id:') || isSemantic,
+    // So that a refetch after a restore replaces a request already in flight
+    context: { queryDeduplication: false },
   })
 
   const {
     data: semanticData,
     loading: semanticLoading,
     error: semanticError,
-    refetch: semanticRefetch,
   } = useQuery(SEMANTIC_SEARCH_PHOTOS, {
     variables: {
       libraryId: activeLibraryId!,
@@ -183,21 +195,10 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
   )
 
   const handleDelete = useCallback(async () => {
-    if (selectedIds.length === 0) return
-    await client.mutate({
-      mutation: SET_PHOTOS_DELETED,
-      variables: { photoIds: selectedIds.join(',') },
-    })
-    clearSelection()
-    // Refetch whichever query is feeding the grid - the filter query is
-    // skipped in semantic mode, so refetching it there would do nothing and
-    // the deleted photos would stay rendered.
-    if (isSemantic) {
-      semanticRefetch()
-    } else {
-      refetch()
-    }
-  }, [client, selectedIds, clearSelection, refetch, isSemantic, semanticRefetch])
+    setBatchModal(null)
+    // Clearing redraws every thumbnail, which mustn't hold up the message
+    if (await deletePhotos(client, selectedIds)) startTransition(clearSelection)
+  }, [client, selectedIds, clearSelection])
 
   const handleRemoveFromAlbum = useCallback(async () => {
     if (selectedIds.length === 0 || !albumId) return
@@ -231,29 +232,12 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
   const hasNextPage = isSemantic
     ? false
     : (data?.allPhotos.pageInfo.hasNextPage ?? false)
-  const endCursor = data?.allPhotos.pageInfo.endCursor
 
-  const loadMore = useCallback(async () => {
-    if (!endCursor) return
-    await fetchMore({
-      variables: { after: endCursor },
-      updateQuery: (
-        prev: AllPhotosResponse,
-        { fetchMoreResult }: { fetchMoreResult?: AllPhotosResponse }
-      ) => {
-        if (!fetchMoreResult) return prev
-        return {
-          allPhotos: {
-            ...fetchMoreResult.allPhotos,
-            edges: [
-              ...prev.allPhotos.edges,
-              ...fetchMoreResult.allPhotos.edges,
-            ],
-          },
-        }
-      },
-    })
-  }, [fetchMore, endCursor])
+  const loadMore = useCallback(
+    () =>
+      loadPage(client, 'allPhotos', { filters, first: PHOTOS_PER_PAGE }),
+    [client, filters]
+  )
 
   const sentinelRef = useInfiniteScroll({
     hasNextPage,
@@ -271,8 +255,8 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
 
   const isSelecting = selectedIds.length > 0
 
-  const handleMouseDown = useCallback(
-    (photoId: string) => (e: React.MouseEvent) => {
+  const handleMouseDown = useStableCallback(
+    (photoId: string, e: React.MouseEvent) => {
       // Check modifiers from both keyboard state and the event itself
       const isShiftClick = shiftKeyPressed || e.shiftKey
       const isCtrlClick = ctrlKeyPressed || e.ctrlKey || e.metaKey
@@ -285,20 +269,12 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
         // Ctrl+click, Shift+click (first selection), or click while selecting: toggle
         toggleSelection(photoId)
       }
-    },
-    [
-      shiftKeyPressed,
-      ctrlKeyPressed,
-      lastSelectedId,
-      isSelecting,
-      selectRange,
-      toggleSelection,
-    ]
+    }
   )
 
   // Navigate to photo detail on click (when not in selection mode)
-  const handleClick = useCallback(
-    (photoId: string) => () => {
+  const handleClick = useStableCallback(
+    (photoId: string) => {
       if (!isSelecting && !ctrlKeyPressed && !shiftKeyPressed) {
         navigate({
           to: '/photo/$id',
@@ -306,8 +282,7 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
           state: { fromBrowse: true },
         })
       }
-    },
-    [isSelecting, ctrlKeyPressed, shiftKeyPressed, navigate]
+    }
   )
 
   const showSelectable = isSelecting || ctrlKeyPressed || shiftKeyPressed
@@ -363,9 +338,9 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
             photo={photo}
             isSelected={selectedIds.includes(photo.id)}
             isSelectable={showSelectable}
-            onMouseDown={handleMouseDown(photo.id)}
-            onClick={handleClick(photo.id)}
-            onLongPress={() => handleLongPress(photo.id)}
+            onMouseDown={handleMouseDown}
+            onClick={handleClick}
+            onLongPress={handleLongPress}
           />
         ))}
 
@@ -379,7 +354,7 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
           onAddTag={() => setBatchModal('tag')}
           onAddAlbum={() => setBatchModal('album')}
           onRemoveFromAlbum={handleRemoveFromAlbum}
-          onDelete={handleDelete}
+          onDelete={() => setBatchModal('delete')}
           onClear={clearSelection}
         />
       )}
@@ -389,6 +364,14 @@ export function Thumbnails({ albumId }: ThumbnailsProps = {}) {
           title={`Tag ${selectedIds.length} photo${selectedIds.length === 1 ? '' : 's'}`}
           label="Tag name"
           onSubmit={(name) => assignTag(name, 'G')}
+          onClose={() => setBatchModal(null)}
+        />
+      )}
+
+      {batchModal === 'delete' && (
+        <ConfirmDeleteDialog
+          count={selectedIds.length}
+          onConfirm={handleDelete}
           onClose={() => setBatchModal(null)}
         />
       )}

@@ -1,9 +1,10 @@
-import { useEffect, useRef, useCallback } from 'react'
+import { useEffect, useRef, useCallback, useState } from 'react'
 
 interface UseInfiniteScrollOptions {
   hasNextPage: boolean
   isFetching: boolean
-  onLoadMore: () => Promise<void>
+  /** Resolving to false waits for the user to scroll before trying again */
+  onLoadMore: () => Promise<boolean>
   rootMargin?: string
 }
 
@@ -14,22 +15,45 @@ export function useInfiniteScroll({
   rootMargin = '1000px',
 }: UseInfiniteScrollOptions) {
   const sentinelRef = useRef<HTMLDivElement>(null)
-  const isFetchingRef = useRef(false)
+  // Whether a load is under way or has failed, for the list that onLoadMore
+  // loads: another list starts afresh
+  const listRef = useRef({ load: onLoadMore, busy: false, failed: false })
+  // A page can be drawn before its promise resolves, when the observer's first
+  // report is still ignored: observe afresh after each load
+  const [loads, setLoads] = useState(0)
 
   const handleIntersect = useCallback(
     async (entries: IntersectionObserverEntry[]) => {
-      const [entry] = entries
+      // A busy page is told of several changes at once: the last one holds
+      const entry = entries[entries.length - 1]
+      if (listRef.current.load !== onLoadMore) {
+        listRef.current = { load: onLoadMore, busy: false, failed: false }
+      }
+      // Kept, so that a late answer only marks the list it was for
+      const list = listRef.current
       if (
         entry.isIntersecting &&
-        !isFetchingRef.current &&
+        !list.busy &&
+        !list.failed &&
         hasNextPage &&
         !isFetching
       ) {
-        isFetchingRef.current = true
+        list.busy = true
         try {
-          await onLoadMore()
+          if (!(await onLoadMore())) {
+            list.failed = true
+            // A sentinel still in view reports nothing new by itself
+            const events = ['scroll', 'wheel', 'touchmove']
+            const retry = () => {
+              events.forEach((e) => removeEventListener(e, retry, true))
+              list.failed = false
+              setLoads((n) => n + 1)
+            }
+            events.forEach((e) => addEventListener(e, retry, true))
+          }
         } finally {
-          isFetchingRef.current = false
+          list.busy = false
+          setLoads((n) => n + 1)
         }
       }
     },
@@ -47,7 +71,7 @@ export function useInfiniteScroll({
 
     observer.observe(sentinel)
     return () => observer.disconnect()
-  }, [handleIntersect, rootMargin])
+  }, [handleIntersect, rootMargin, loads])
 
   return sentinelRef
 }

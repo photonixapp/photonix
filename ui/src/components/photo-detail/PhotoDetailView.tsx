@@ -12,7 +12,8 @@ import { useCurrentPhotoData } from './hooks/useCurrentPhotoData'
 import { useOptimalResolution } from './hooks/useOptimalResolution'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
 import { UPDATE_PHOTO_RATING } from '../../lib/photos/graphql'
-import { SET_PHOTOS_DELETED } from '../../lib/photos/batch-graphql'
+import { deletePhotos } from '../../lib/photos/deletion'
+import { ConfirmDeleteDialog } from '../ui/ConfirmDeleteDialog'
 import { addToast } from '../../lib/ui/store'
 import type { PhotoDetail } from '../../lib/photos/detail-types'
 
@@ -91,28 +92,15 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     }
   }, [navigate, router])
 
-  // Soft-delete the current photo, then return to the grid. The grid isn't
-  // mounted yet, so drop its cached lists for them to be fetched afresh.
-  const [setPhotosDeleted] = useMutation(SET_PHOTOS_DELETED)
+  // Move the current photo to Trash, then return to the grid
   const client = useApolloClient()
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const handleDelete = useCallback(async () => {
-    if (!window.confirm('Delete this photo?')) return
-    try {
-      const result = await setPhotosDeleted({
-        variables: { photoIds: currentPhoto.id },
-      })
-      if (result.data?.setPhotosDeleted.ok) {
-        addToast('Photo deleted', 'success')
-        client.cache.evict({ fieldName: 'allPhotos' })
-        client.cache.evict({ fieldName: 'mapPhotos' })
-        close()
-      } else {
-        addToast("Couldn't delete photo")
-      }
-    } catch {
-      addToast("Couldn't delete photo")
-    }
-  }, [currentPhoto.id, setPhotosDeleted, close, client])
+    setConfirmingDelete(false)
+    if (!(await deletePhotos(client, [currentPhoto.id]))) return
+    // Let the message be drawn first: a long grid takes a while to mount
+    requestAnimationFrame(() => setTimeout(close))
+  }, [client, currentPhoto.id, close])
 
   const toggleInfo = useCallback(() => {
     setShowInfo((prev) => !prev)
@@ -174,6 +162,7 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     onTogglePeopleBoxes: togglePeopleBoxes,
     onToggleObjectBoxes: toggleObjectBoxes,
     onToggleInfo: toggleInfo,
+    enabled: !confirmingDelete,
   })
 
   return (
@@ -191,7 +180,7 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
           downloadUrl={photo.downloadUrl}
           showInfo={showInfo}
           onToggleInfo={toggleInfo}
-          onDelete={handleDelete}
+          onDelete={() => setConfirmingDelete(true)}
         />
       )}
 
@@ -238,6 +227,14 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
         onTagsUpdated={refetchCurrentPhoto}
         resolution={resolution}
       />
+
+      {confirmingDelete && (
+        <ConfirmDeleteDialog
+          count={1}
+          onConfirm={handleDelete}
+          onClose={() => setConfirmingDelete(false)}
+        />
+      )}
     </div>
   )
 }
