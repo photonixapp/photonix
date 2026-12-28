@@ -244,6 +244,16 @@ silently implement something else.
   change (the shared Postgres Cluster gains the `photonix` managed role, which CNPG reconciles without
   a restart), 0 to destroy. The additions outside the `photonix` namespace are the DNS record and the
   database objects in `postgres`. One lens round (A, B and D with the KB lessons), then a fix round.
+- 2026-12-28 — PR review fixes. (1) The toolbar's download link saved the 202 "Preparing your
+  download" page as the file; it is now a button that polls with `HEAD` and downloads when the
+  original is ready (it also follows the photo swiped to, which the link did not). (2) Importing a
+  file again called it a duplicate even when the library had lost its own copy (source gone before
+  the upload, or object missing from the bucket); it now becomes the row's new source and is
+  uploaded (`reattach_lost_original`). The cost is one `HEAD` per duplicate of a verified file.
+  (3) Deleting a library with remote files destroyed the only stored copy of its key; that is now
+  refused. `LibraryPath.storage_location` is `RESTRICT` instead of `PROTECT` (changed in `0023`, no
+  schema effect), so a library without remote files can be deleted together with its own location.
+  Also added §7.1.
 
 ---
 
@@ -309,7 +319,7 @@ account stays as the second copy.
 | **Post-quantum by default** | All keys are age's native hybrid post-quantum type (ML-KEM-768 combined with X25519: recipients `age1pq1...`, identities `AGE-SECRET-KEY-PQ-1...`), which age ships since v1.3.0 and generates by default since v1.4.0. Reason: the ciphertext sits with a third-party provider for decades, and a recorded copy could be opened later by a quantum computer if the file keys were wrapped with X25519 alone (elliptic-curve keys fall to the same attack as RSA). The bulk cipher, ChaCha20-Poly1305 with 256-bit keys, is not affected. No classic-only keys are ever generated. |
 | **Encryption tool** | Photonix calls the reference `age` binary (pinned at v1.4.0 or newer, checksum-verified in the Docker image) through one module, `photonix/storage/crypto.py`. The Python binding `pyrage` 1.4.0 was rejected because it has no native post-quantum identity type (§3.6). Identities are passed to the binary on a pipe or memory file, never on the command line and never written to disk. |
 | **Key custody** | Each library has its own age identity. It is stored in the database encrypted to an instance identity that comes from the `PHOTONIX_STORAGE_IDENTITY` environment variable. Losing both the instance identity and the exported library keys loses the photos, so `export_library_key` exists and M10 requires the founder to store its output before importing. |
-| **Hosted threat model** | A hosted operator can read photos. This is stated in the docs, and self-hosting is the answer for anyone who needs more. No client-side key mode in this plan. |
+| **Hosted threat model** | A hosted operator can read photos. This is stated in the docs, and self-hosting is the answer for anyone who needs more. No client-side key mode in this plan; §7.1 keeps the way open for one. |
 | **Object keys** | Opaque: `{prefix}{library_id}/originals/{photofile_id}.age`, `{prefix}{library_id}/derived/{photofile_id}/{W}x{H}_{crop}_q{Q}.jpg.age`, `{prefix}{library_id}/manifest/manifest-{YYYYMMDD}.jsonl.age`. File names never appear in keys; a nightly encrypted manifest maps keys to original paths. With `encrypted=False` the `.age` suffix is dropped. |
 | **Bring your own bucket** | A `StorageLocation` row holds endpoint, bucket, prefix and credentials. A location with `library` set belongs to that library only; one with `library` null is instance-wide and can be attached to any library by an admin. Secrets are stored age-encrypted to the instance identity. |
 | **Local libraries** | Unchanged in behaviour. Whether a file is local or remote is decided per `PhotoFile` (`storage_state`), so a library can be part-migrated and still work. |
@@ -317,7 +327,7 @@ account stays as the second copy.
 | **Never re-read originals** | For remote files, classifiers, tiles and smaller thumbnails read the 3840 working copy. The original is fetched only for download, "Load original", regenerating the working copy, export, migration and deep verification. |
 | **Raw files** | For remote files the full-resolution JPEG from raw conversion lives in scratch only and is never uploaded. Persisting it would add roughly a fifth to storage for no feature the zoom cap allows. |
 | **Zoom cap** | Deep zoom on a remote photo stops at the working copy's resolution. A "Load original" action fetches and decrypts the original into scratch, after which tiles use it. Local photos keep full-resolution tiles. |
-| **Serving** | URLs do not change. Thumbnails stay under `/thumbnails/...`: nginx serves the local cache file and falls back to an app view that fetches, decrypts and caches it. Downloads stay at `/download/<photo_id>/`. Both remain unauthenticated capability URLs, as today. No presigned URLs in this plan, because the objects are ciphertext. |
+| **Serving** | URLs do not change. Thumbnails stay under `/thumbnails/...`: nginx serves the local cache file and falls back to an app view that fetches, decrypts and caches it. Downloads stay at `/download/<photo_id>/`. Both remain unauthenticated capability URLs, as today. No presigned URLs in this plan, because the objects are ciphertext; §7.1 describes how a browser could use them later. |
 | **Local disk role** | For remote files `THUMBNAIL_ROOT` is a bounded cache and `SCRATCH_DIR` holds transient originals and raw conversions. Both can be an `emptyDir`. Defaults: `DERIVATIVE_CACHE_MAX_BYTES` 20 GiB, `SCRATCH_ORIGINALS_MAX_BYTES` 5 GiB. |
 | **Ingest path** | Remote libraries ingest through `import_photos <dir> --library <id>` reading a local directory (for the founder, staged restic restores). The watcher and periodic rescan keep ignoring remote libraries. |
 | **Upload integrity** | Objects up to 128 MiB are sent with one `PutObject` carrying `ContentMD5`, then `HeadObject` must report the expected size before the file is marked verified. Larger objects use multipart and must pass a download-decrypt-hash check before they are marked verified. The source file is never deleted before `storage_state='V'`. |
@@ -1014,3 +1024,47 @@ Other ideas:
 - Persist the face index and other `MODEL_DIR` state to the derivatives location so a fresh
   pod does not rebuild it.
 - Avatars (`DATA_DIR/cache/avatars`) are still local files.
+
+### 7.1 Key rotation, direct upload and browser decryption
+
+None of this is built. It is written down so that nothing in this plan, or after it, closes the
+way. Everything stored so far is one format (age v1, one post-quantum key per library), so each
+part can be added later without re-encrypting what exists.
+
+**Changing keys or algorithms per file.**
+
+- An age header names its own recipient types, so files under old and new keys can sit side by
+  side. The bulk cipher (ChaCha20-Poly1305) is fixed by the age v1 format; replacing it means a
+  second container format.
+- Add `enc_format` and `key_id` to `PhotoFile` and to the manifest lines, and a `LibraryKey` table
+  (recipient, sealed identity, created, retired) in place of the two fields on `Library`. Backfill
+  is one constant value. Derivatives need the same record, or are remade under the new key.
+- Then a resumable re-encrypt command: decrypt, encrypt to the current key, upload, verify, and
+  only then change the row. `export_library_key` and `recover_library.sh` must handle several keys.
+- Cheapest before the 8 TB import (M10), but not required for it.
+
+**Direct upload from the browser.**
+
+- The browser encrypts to the library's public recipient (`ageRecipient`, already in the API), so
+  it holds no secret, and sends the ciphertext to a presigned `PUT`. B2 has no presigned `POST`.
+  The bucket needs CORS rules.
+- New storage state "uploaded by a client". The server downloads, decrypts and hashes the object
+  itself before `V`: a verified row with a sha256 is what allows other copies of those bytes to be
+  deleted, so a hash claimed by a client must never be enough.
+- Clients write to `incoming/`, and the server copies the object to its final key once verified. A
+  presigned URL for the final key could overwrite a verified original until it expires.
+- The server still reads each original once, for metadata, derivatives and analysis. That halves
+  its traffic (no upload leg); derivatives made in the browser would save most of the rest.
+- Builds on the upload API slice above.
+
+**Direct download and decryption in the browser.**
+
+- `typage` (the age author's TypeScript implementation) reads these post-quantum files as a stream.
+- Never send the library identity to a browser: it opens every photo of the library, for ever. The
+  server unwraps one object's age header and sends that file key, after the usual permission
+  check, with a short-lived presigned `GET`. The `age` command can't output a file key, so this
+  needs a small helper on the Go library or `typage`.
+- Start with originals and the 3840 copy. Grid thumbnails stay on the server cache, where one
+  request each is cheaper than a presigned URL, a key and a decryption each.
+- This saves bandwidth, not trust: the server still holds the keys. Keys that only the client has
+  are #59, and rule out server-side analysis, thumbnails and search.

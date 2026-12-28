@@ -34,6 +34,12 @@ python manage.py import_photos <dir> --library <library id or name> [--delete-af
 upload has been verified and the row is safe, so the bucket holds the only copy. Test the
 recovery below first.
 
+Importing a file whose bytes the library already has is skipped as a duplicate, unless the library
+has lost its own copy: the source went away before it was uploaded, or the object is missing from
+the bucket. The file then becomes that photo's new source and is uploaded, so importing again from
+any good copy is how to repair what `storage_fsck` reports as a missing original. (This check asks
+the bucket about every duplicate, so importing a large folder again takes a while.)
+
 Never roll the image back past migration `0023_object_storage` once remote files exist: the
 reverse migration refuses while any file is remote, because older code would treat remote rows as
 missing local files.
@@ -45,6 +51,10 @@ by `export_library_key`) and the bucket. The instance identity only matters to a
 Photonix. **Losing both the instance identity and the exported library key loses the photos.**
 Store the library key in a password manager before importing anything, and test the recovery
 below once.
+
+A library with files in object storage can't be deleted, because its key would go with it. Move the
+files out first (`migrate_library_storage <library> --to local:<directory>`), or export the key and
+delete the photos.
 
 ## Checking and exporting
 
