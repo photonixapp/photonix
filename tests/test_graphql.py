@@ -9,6 +9,7 @@ from asgiref.sync import async_to_sync
 from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import PBKDF2PasswordHasher
 from django.contrib.auth.models import AnonymousUser
+from django.utils import timezone
 from graphql_jwt.refresh_token.utils import get_refresh_token_model
 from graphql_jwt.shortcuts import create_refresh_token
 import pytest
@@ -19,6 +20,7 @@ from .utils import get_graphql_content
 from photonix.photos.models import Tag, PhotoTag, Library, LibraryPath, Photo
 from photonix.photos.utils.db import record_photo
 from photonix.accounts.models import User
+from photonix.accounts.sessions import retire_refresh_token, revoke_refresh_tokens
 
 
 class TestGraphQL(unittest.TestCase):
@@ -476,6 +478,43 @@ class TestGraphQL(unittest.TestCase):
 
     def assert_refused(self, token):
         assert self.refresh(token)['errors'][0]['message'] == 'Invalid refresh token'
+
+    def later(self, **delta):
+        return mock.patch('django.utils.timezone.now', return_value=timezone.now() + datetime.timedelta(**delta))
+
+    def test_refresh_can_be_repeated_if_the_new_token_never_arrived(self):
+        """As when the page is reloaded before the browser stores the new token."""
+        token = create_refresh_token(self.defaults['user']).get_token()
+        assert 'errors' not in self.refresh(token)
+        with self.later(seconds=50):
+            refreshed = self.refresh(token)
+        assert 'errors' not in refreshed
+        self.assert_live(refreshed['data']['refreshToken']['refreshToken'])
+        # Repeating it doesn't extend the time allowed
+        with self.later(seconds=70):
+            self.assert_refused(token)
+
+    def test_logging_out_also_ends_the_token_it_replaced(self):
+        old_token = create_refresh_token(self.defaults['user']).get_token()
+        new_token = self.refresh(old_token)['data']['refreshToken']['refreshToken']
+        response = ApiClient(user=AnonymousUser()).post_graphql("""
+            mutation Revoke($token: String!) { revokeToken(refreshToken: $token) { revoked } }
+        """, {'token': new_token})
+        assert 'errors' not in response.json()
+        self.assert_refused(new_token)
+        self.assert_refused(old_token)
+
+    def test_change_password_also_ends_replaced_tokens(self):
+        token = create_refresh_token(self.defaults['user']).get_token()
+        self.refresh(token)
+        assert self.change_password(self.defaults['password'])['ok'] is True
+        self.assert_refused(token)
+
+    def test_token_revoked_during_a_refresh_stays_revoked(self):
+        refresh_token = create_refresh_token(self.defaults['user'])
+        revoke_refresh_tokens(self.defaults['user'])
+        retire_refresh_token(refresh_token)  # still holds the token as it was before
+        self.assert_refused(refresh_token.get_token())
 
     def test_change_password_ends_other_sessions(self):
         other_device = create_refresh_token(self.defaults['user']).get_token()

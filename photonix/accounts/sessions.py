@@ -1,10 +1,45 @@
+from datetime import timedelta
+
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext as _
 import graphql_jwt
 from graphql_jwt.exceptions import JSONWebTokenError
 from graphql_jwt.refresh_token.utils import get_refresh_token_model
+
+
+# How long a refresh token still works after being swapped for a new one. If the
+# page is reloaded or the connection drops before the browser stores the new
+# token, the old one is all it has, and refusing it would sign the user out.
+REFRESH_TOKEN_GRACE = timedelta(seconds=60)
+
+
+def _live() -> Q:
+    """Tokens that still work. After a swap, `revoked` is set to the time the
+    grace period ends, so it can be in the future."""
+    return Q(revoked__isnull=True) | Q(revoked__gt=timezone.now())
+
+
+def get_live_refresh_token(refresh_token_model, token, context=None):
+    """JWT_GET_REFRESH_TOKEN_HANDLER: allows tokens in their grace period."""
+    return refresh_token_model.objects.get(_live(), token=token)
+
+
+def retire_refresh_token(refresh_token) -> None:
+    """Start the grace period of a token that has been swapped for a new one.
+
+    Only the first swap counts, so using the token again doesn't extend it, and
+    a token revoked while the swap was running stays revoked."""
+    get_refresh_token_model().objects.filter(
+        pk=refresh_token.pk, revoked__isnull=True).update(revoked=timezone.now() + REFRESH_TOKEN_GRACE)
+
+
+def end_grace_periods(user) -> None:
+    """Stop the user's already swapped tokens from working."""
+    now = timezone.now()
+    get_refresh_token_model().objects.filter(user=user, revoked__gt=now).update(revoked=now)
 
 
 def revoke_refresh_tokens(user) -> int:
@@ -14,7 +49,7 @@ def revoke_refresh_tokens(user) -> int:
     (JWT_EXPIRATION_DELTA). Update the user's row first, in the same
     transaction: that lock is what keeps sign-ins out (see lock_sign_in)."""
     return get_refresh_token_model().objects.filter(
-        user=user, revoked__isnull=True).update(revoked=timezone.now())
+        _live(), user=user).update(revoked=timezone.now())
 
 
 def lock_sign_in(user) -> bool:
