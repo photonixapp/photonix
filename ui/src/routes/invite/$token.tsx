@@ -12,6 +12,7 @@ import {
   GET_INVITATION_INFO,
 } from '../../lib/settings/graphql'
 import { getErrorMessage } from '../../lib/onboarding'
+import { MIN_PASSWORD_LENGTH, PASSWORD_HINT } from '../../lib/auth/password'
 
 // Public route (outside `_authenticated`): the unguessable token in the URL
 // is the authorization, mirroring the backend's capability-URL design.
@@ -22,7 +23,12 @@ export const Route = createFileRoute('/invite/$token')({
 const signupSchema = z
   .object({
     username: z.string().min(1, 'Username is required'),
-    password: z.string().min(8, 'Password must be at least 8 characters'),
+    password: z
+      .string()
+      .min(
+        MIN_PASSWORD_LENGTH,
+        `Password must be at least ${MIN_PASSWORD_LENGTH} characters`
+      ),
     passwordConfirm: z.string().min(1, 'Please confirm your password'),
   })
   .refine((data) => data.password === data.passwordConfirm, {
@@ -176,6 +182,7 @@ function InvitePage() {
                       onBlur={field.handleBlur}
                       error={getErrorMessage(field.state.meta.errors)}
                       autoComplete="new-password"
+                      hint={PASSWORD_HINT}
                       data-testid="invite-password-input"
                     />
                   )}

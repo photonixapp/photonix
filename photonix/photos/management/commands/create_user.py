@@ -2,6 +2,8 @@ from getpass import getpass
 import sys
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand
 
 from photonix.photos.models import Library, LibraryUser
@@ -40,15 +42,17 @@ class Command(BaseCommand):
         '''Method to validate the password.'''
         if not password:
             password = getpass('Please enter password (hidden): ')
-        if len(password) >= 8:
-            user = User.objects.create(username=username)
+        user = User(username=username)
+        try:
+            validate_password(password, user)
+        except ValidationError as error:
+            print(' '.join(error.messages))
+            self.validate_password(username)
+        else:
             user.set_password(password)
             user.save()
             print(f'\nUser created with name "{username}"')
             self.show_libraries_list(user)
-        else:
-            print('Password must be at least 8 characters long!')
-            self.validate_password(username)
 
     def assign_user_to_library(self, lib_num_obj_pair_list, user, lib_sequence_list):
         '''Method to assign user to selected libarary.'''

@@ -17,6 +17,7 @@ import {
   cancelTokenRefresh,
   performTokenRefresh,
   setAuthFailureCallback,
+  setRefreshTokenCookie,
   setSessionActive,
   enableVisibilityRefresh,
   disableVisibilityRefresh,
@@ -97,11 +98,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setAccessToken(token, payload.exp)
           setSessionActive(true)
 
-          Cookies.set('refreshToken', newRefreshToken, {
-            expires: 365,
-            sameSite: 'strict',
-            secure: window.location.protocol === 'https:',
-          })
+          setRefreshTokenCookie(newRefreshToken)
 
           scheduleTokenRefresh()
           enableVisibilityRefresh()

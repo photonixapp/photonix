@@ -10,7 +10,7 @@ import {
 } from '../../lib/onboarding'
 import { useAuth } from '../../lib/auth/auth-context'
 import { setAccessToken } from '../../lib/auth/auth-store'
-import Cookies from 'js-cookie'
+import { setRefreshTokenCookie } from '../../lib/auth/token-refresh'
 
 export const Route = createFileRoute('/onboarding/complete')({
   component: OnboardingComplete,
@@ -25,14 +25,17 @@ function OnboardingComplete() {
 
   useEffect(() => {
     if (data?.afterSignup) {
+      const { token, refreshToken } = data.afterSignup
+      if (!token || !refreshToken) {
+        // Nothing to sign in with; the app decides where to go from here
+        window.location.replace('/')
+        return
+      }
+
       // Store tokens - decode JWT to get expiry
-      const payload = JSON.parse(atob(data.afterSignup.token.split('.')[1]))
-      setAccessToken(data.afterSignup.token, payload.exp)
-      Cookies.set('refreshToken', data.afterSignup.refreshToken, {
-        sameSite: 'strict',
-        secure: window.location.protocol === 'https:',
-        expires: 365,
-      })
+      const payload = JSON.parse(atob(token.split('.')[1]))
+      setAccessToken(token, payload.exp)
+      setRefreshTokenCookie(refreshToken)
 
       // Clear onboarding state
       reset()

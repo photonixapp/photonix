@@ -27,6 +27,9 @@ SCRATCH_DIR = str(Path(DATA_DIR) / 'scratch')
 # never use it outside the test suite.
 STORAGE_IDENTITY = 'AGE-SECRET-KEY-PQ-1946QXNCUP9U34WC0DNUHY3NNCXNWRJ09NNWDMPCTAENCMNXYFXQSJYRUXD'
 
+# Fixed, since the default depends on whether the machine has a /data folder
+LIBRARY_PATH_ROOTS = ['/data']
+
 # Some classifier assets are placed directly in the real models dir
 # (data/models/<name>) rather than published in the downloadable manifest, so
 # their versions aren't fetchable over the network:

@@ -1,4 +1,4 @@
-import { StrictMode, useEffect } from 'react'
+import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ApolloProvider } from '@apollo/client/react'
 import { RouterProvider } from '@tanstack/react-router'
@@ -17,7 +17,14 @@ installHostAppHooks()
 
 function AppWithRouter() {
   const auth = useAuth()
-  const router = createAppRouter(auth)
+  const [router] = useState(() => createAppRouter(auth))
+
+  // Re-run route beforeLoad guards whenever auth state changes (e.g. initial
+  // token check finishing or logout clearing the session).
+  useEffect(() => {
+    router.update({ context: { auth } })
+    router.invalidate()
+  }, [router, auth])
 
   // Upgrade the native wrappers' `window.showSettings()` from the full-page
   // fallback (installHostAppHooks) to an in-app navigation.
@@ -27,7 +34,7 @@ function AppWithRouter() {
     }
   }, [router])
 
-  return <RouterProvider router={router} />
+  return <RouterProvider router={router} context={{ auth }} />
 }
 
 createRoot(document.getElementById('root')!).render(

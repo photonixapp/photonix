@@ -13,10 +13,16 @@ import {
 } from '../../lib/account/graphql'
 import { getErrorMessage } from '../../lib/onboarding'
 import { addToast } from '../../lib/ui/store'
+import { MIN_PASSWORD_LENGTH, PASSWORD_HINT } from '../../lib/auth/password'
 
 const newUserSchema = z.object({
   username: z.string().min(1, 'Username is required'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
+  password: z
+    .string()
+    .min(
+      MIN_PASSWORD_LENGTH,
+      `Password must be at least ${MIN_PASSWORD_LENGTH} characters`
+    ),
   email: z.string().email('Enter a valid email address').or(z.literal('')),
 })
 
@@ -170,6 +176,7 @@ export function UsersPage() {
                   onBlur={field.handleBlur}
                   error={getErrorMessage(field.state.meta.errors)}
                   autoComplete="new-password"
+                  hint={PASSWORD_HINT}
                   data-testid="new-user-password-input"
                 />
               )}

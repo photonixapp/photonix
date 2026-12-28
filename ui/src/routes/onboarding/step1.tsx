@@ -10,6 +10,7 @@ import {
   useOnboardingStore,
   getErrorMessage,
 } from '../../lib/onboarding'
+import { MIN_PASSWORD_LENGTH, PASSWORD_HINT } from '../../lib/auth/password'
 
 export const Route = createFileRoute('/onboarding/step1')({
   component: Step1AdminUser,
@@ -18,7 +19,12 @@ export const Route = createFileRoute('/onboarding/step1')({
 const step1Schema = z
   .object({
     username: z.string().min(1, 'Username is required'),
-    password: z.string().min(8, 'Password must be at least 8 characters'),
+    password: z
+      .string()
+      .min(
+        MIN_PASSWORD_LENGTH,
+        `Password must be at least ${MIN_PASSWORD_LENGTH} characters`
+      ),
     passwordConfirm: z.string().min(1, 'Please confirm your password'),
   })
   .refine((data) => data.password === data.passwordConfirm, {
@@ -103,6 +109,7 @@ function Step1AdminUser() {
               error={getErrorMessage(field.state.meta.errors)}
               placeholder="Enter a secure password"
               autoComplete="new-password"
+              hint={PASSWORD_HINT}
               data-testid="password-input"
             />
           )}

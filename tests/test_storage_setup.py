@@ -260,7 +260,7 @@ mutation ($input: CreateLibraryInput!) {
 
 @pytest.mark.django_db
 def test_create_library_rejects_s3():
-    user = LibraryUserFactory().user
+    user = LibraryUserFactory(user__is_staff=True).user
     client = ApiClient(user=user)
     before = Library.objects.count()
     response = client.post_graphql(CREATE_LIBRARY, {'input': {'name': 'Remote', 'backendType': 'S3', 'path': 'bucket'}})
@@ -282,7 +282,7 @@ def test_create_library_input_has_no_s3_arguments():
 
 @pytest.mark.django_db
 def test_create_library_local_still_works():
-    client = ApiClient(user=LibraryUserFactory().user)
+    client = ApiClient(user=LibraryUserFactory(user__is_staff=True).user)
     response = client.post_graphql(CREATE_LIBRARY, {'input': {'name': 'Local', 'backendType': 'Lo', 'path': '/data/photos'}})
     assert get_graphql_content(response)['data']['createLibrary']['ok']
     assert LibraryPath.objects.get(library__name='Local').backend_type == 'Lo'
@@ -660,7 +660,7 @@ def test_update_library_refuses_source_or_watch_change_for_s3_library(change):
 
 @pytest.mark.django_db
 def test_update_library_ui_shaped_save_works_for_s3_library():
-    membership = LibraryUserFactory(owner=True)
+    membership = LibraryUserFactory(owner=True, user__is_staff=True)
     path = LibraryPath.objects.create(
         library=membership.library, type='St', backend_type='S3', path=BUCKET, storage_location=make_location())
     client = ApiClient(user=membership.user)

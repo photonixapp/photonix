@@ -28,7 +28,9 @@ class Command(BaseCommand):
             user.has_created_library = True
             user.has_configured_importing = True
             user.has_configured_image_analysis = True
-            user.save()
+            user.save(update_fields=[
+                'has_set_personal_info', 'has_created_library',
+                'has_configured_importing', 'has_configured_image_analysis'])
         except IntegrityError:
             user = User.objects.get(username='demo')
 

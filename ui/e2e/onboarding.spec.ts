@@ -66,6 +66,16 @@ test.describe.serial('Onboarding Flow', () => {
     await page.getByTestId('library-name-input').fill('My Photos')
     // Local storage is default, base path is pre-filled
     await expect(page.getByTestId('base-path-input')).toHaveValue('/data/photos')
+
+    // A folder outside the allowed roots is refused with the server's message
+    await page.getByTestId('base-path-input').fill('/etc')
+    await page.getByTestId('submit-button').click()
+    await expect(
+      page.getByText('Folder must be an absolute path inside')
+    ).toBeVisible()
+    await expect(page).toHaveURL('/onboarding/step3')
+
+    await page.getByTestId('base-path-input').fill('/data/photos')
     await page.getByTestId('submit-button').click()
 
     // Step 4: Photo Importing
@@ -122,7 +132,7 @@ test.describe.serial('Onboarding Flow', () => {
     await page.getByTestId('password-confirm-input').fill('short')
     await page.getByTestId('submit-button').click()
 
-    await expect(page.getByText('Password must be at least 8 characters')).toBeVisible()
+    await expect(page.getByText('Password must be at least 12 characters')).toBeVisible()
   })
 
   test('validates password confirmation matches', async ({ page }) => {

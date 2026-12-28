@@ -4,6 +4,7 @@ import type { TypedDocumentNode } from '@apollo/client'
 export interface ChangePasswordResponse {
   changePassword: {
     ok: boolean
+    refreshToken: string | null
   }
 }
 
@@ -19,6 +20,7 @@ export const CHANGE_PASSWORD: TypedDocumentNode<
   mutation ChangePassword($oldPassword: String!, $newPassword: String!) {
     changePassword(oldPassword: $oldPassword, newPassword: $newPassword) {
       ok
+      refreshToken
     }
   }
 `

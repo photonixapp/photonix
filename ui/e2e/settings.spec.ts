@@ -90,6 +90,69 @@ User.objects.filter(username='${ADMIN_USER.username}').update(is_staff=True)
     await changePassword('differentpassword1', SETTINGS_USER.password)
   })
 
+  test('changing the password signs out other devices but not this one', async ({
+    page,
+    browser,
+  }) => {
+    const newPassword = 'differentpassword1'
+    const otherContext = await browser.newContext()
+    try {
+      const otherPage = await otherContext.newPage()
+      await login(otherPage, SETTINGS_USER.username, SETTINGS_USER.password)
+      await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
+      await openSettings(page)
+
+      await page.getByTestId('old-password-input').fill(SETTINGS_USER.password)
+      await page.getByTestId('new-password-input').fill(newPassword)
+      await page.getByTestId('new-password-confirm-input').fill(newPassword)
+      await page.getByTestId('account-save').click()
+      await expect(page.getByTestId('account-success')).toHaveText(
+        'Password changed. Your other devices will be signed out within 15 minutes.',
+        { timeout: 10000 }
+      )
+
+      // A reload needs a token refresh, so it shows who still has a session
+      await otherPage.reload()
+      await expect(otherPage).toHaveURL(/\/login/, { timeout: 10000 })
+
+      await page.reload()
+      await expect(page.getByTestId('password-card')).toBeVisible({
+        timeout: 10000,
+      })
+      await expect(page).toHaveURL('/settings/account')
+    } finally {
+      await otherContext.close()
+      // Later tests sign in as the same user
+      setupTestUser(SETTINGS_USER.username, SETTINGS_USER.password)
+    }
+  })
+
+  test('explains why a new password is refused', async ({ page }) => {
+    await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
+    await openSettings(page)
+
+    const submit = async (newPw: string) => {
+      await page.getByTestId('old-password-input').fill(SETTINGS_USER.password)
+      await page.getByTestId('new-password-input').fill(newPw)
+      await page.getByTestId('new-password-confirm-input').fill(newPw)
+      await page.getByTestId('account-save').click()
+    }
+
+    // Too short: caught by the form
+    await submit('elevenchars')
+    await expect(
+      page.getByText('New password must be at least 12 characters')
+    ).toBeVisible()
+
+    // Long enough but common: the server's reason is shown
+    await submit('password1234')
+    await expect(page.getByTestId('account-error')).toContainText(
+      'This password is too common.',
+      { timeout: 10000 }
+    )
+    await expect(page.getByTestId('account-success')).toHaveCount(0)
+  })
+
   test('edits profile email and it persists', async ({ page }) => {
     await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
     await openSettings(page)
@@ -196,8 +259,50 @@ print(f'{library.classification_color_enabled},{store.watch_for_changes}')
     expect(dbState.trim()).toBe('False,True')
   })
 
-  test('adds and removes an import path', async ({ page }) => {
+  test('non-staff owners see read-only folders and no New library card', async ({
+    page,
+  }) => {
     await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
+    await openSettings(page, 'settings-nav-libraries')
+    await expect(page.getByTestId('libraries-card')).toBeVisible()
+    await page.locator('[data-testid^="library-settings-link-"]').first().click()
+
+    await expect(page.getByTestId('library-folders-readonly')).toContainText(
+      'Ask an admin to change these folders.',
+      { timeout: 10000 }
+    )
+    await expect(page.getByTestId('library-source-folder-text')).toHaveText(
+      '/data/photos'
+    )
+    await expect(page.getByTestId('library-source-folder-input')).toHaveCount(0)
+    await expect(page.getByTestId('library-import-path-input')).toHaveCount(0)
+    await expect(page.getByTestId('library-delete-after-import')).toHaveCount(0)
+    await expect(page.getByTestId('library-storage-save')).toHaveCount(0)
+    await expect(page.getByTestId('setting-watchPhotos')).toBeEnabled()
+
+    // The profile is loaded by now, so an absent card is not just a late one
+    await page.getByTestId('settings-nav-libraries').click()
+    await expect(page.getByTestId('libraries-card')).toBeVisible()
+    await expect(page.getByTestId('new-library-card')).toHaveCount(0)
+  })
+
+  test('staff see an editable New library card and folders', async ({ page }) => {
+    await login(page, ADMIN_USER.username, ADMIN_USER.password)
+    await openSettings(page, 'settings-nav-libraries')
+    await expect(page.getByTestId('new-library-card')).toBeVisible({
+      timeout: 10000,
+    })
+    await page.locator('[data-testid^="library-settings-link-"]').first().click()
+    await expect(page.getByTestId('library-source-folder-input')).toBeEditable({
+      timeout: 10000,
+    })
+    await expect(page.getByTestId('library-import-path-input')).toBeEditable()
+    await expect(page.getByTestId('library-storage-save')).toBeVisible()
+    await expect(page.getByTestId('library-folders-readonly')).toHaveCount(0)
+  })
+
+  test('adds and removes an import path', async ({ page }) => {
+    await login(page, ADMIN_USER.username, ADMIN_USER.password)
     await openSettings(page, 'settings-nav-libraries')
     await page.locator('[data-testid^="library-settings-link-"]').first().click()
     await expect(page.getByTestId('library-storage-card')).toBeVisible({
@@ -232,10 +337,20 @@ print(LibraryPath.objects.filter(type='Im', path='/data/e2e-import').count())
   })
 
   test('creates a new library that appears in the switcher', async ({ page }) => {
-    await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
+    await login(page, ADMIN_USER.username, ADMIN_USER.password)
     await openSettings(page, 'settings-nav-libraries')
 
+    // A folder outside the allowed roots is refused
     await page.getByTestId('new-library-button').click()
+    await page.getByTestId('new-library-name-input').fill('Refused E2E Library')
+    await page.getByTestId('new-library-path-input').fill('/etc')
+    await page.getByTestId('new-library-save').click()
+    await expect(
+      page
+        .getByTestId('toast-error')
+        .filter({ hasText: 'Folder must be an absolute path inside' })
+    ).toBeVisible()
+
     await page.getByTestId('new-library-name-input').fill('Second E2E Library')
     await page.getByTestId('new-library-path-input').fill('/data/photos')
     await page.getByTestId('new-library-save').click()
@@ -320,7 +435,6 @@ print(f'{user.is_active},{user.has_configured_image_analysis}')
     await login(page, SETTINGS_USER.username, SETTINGS_USER.password)
     await openSettings(page, 'settings-nav-libraries')
     // The seeded library: 'Test Library', or 'Renamed E2E Library' after the rename test.
-    // Not .first(), which could pick 'Second E2E Library' (all classifiers off).
     await page
       .locator('[data-testid^="library-settings-link-"]')
       .filter({ hasText: /^(Test Library|Renamed E2E Library)$/ })
@@ -354,9 +468,9 @@ print(f'{user.is_active},{user.has_configured_image_analysis}')
     // Restore Style so re-runs that reuse the user still start from "on".
     runDjangoCommand(`
 from photonix.photos.models import Library
-Library.objects.filter(users__user__username='${SETTINGS_USER.username}').exclude(
-    name='Second E2E Library'
-).update(classification_style_enabled=True)
+Library.objects.filter(users__user__username='${SETTINGS_USER.username}').update(
+    classification_style_enabled=True
+)
 `)
   })
 })
