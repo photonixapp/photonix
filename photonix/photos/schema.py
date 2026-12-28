@@ -31,7 +31,8 @@ User = get_user_model()
 class LibraryType(DjangoObjectType):
     class Meta:
         model = Library
-        fields = "__all__"
+        # age_identity_enc is the library's sealed private key; never expose it.
+        exclude = ('age_identity_enc',)
 
 
 class CameraType(DjangoObjectType):
@@ -61,7 +62,9 @@ class PhotoTagType(DjangoObjectType):
 class PhotoFileType(DjangoObjectType):
     class Meta:
         model = PhotoFile
-        fields = "__all__"
+        # spool_path is a server-side filesystem path; the other two are
+        # internal object storage bookkeeping.
+        exclude = ('spool_path', 'delete_source', 'stored_multipart', 'migration_source_path', 'migration_owned')
 
 
 class CustomNode(graphene.Node):
@@ -90,6 +93,7 @@ class PhotoNode(DjangoObjectType):
     rotation = graphene.Int()
     user_rotation = graphene.Int()
     download_url = graphene.String()
+    tile_max_dimension = graphene.Int()
 
     color_tags = graphene.List(PhotoTagType)
     location_tags = graphene.List(PhotoTagType)
@@ -151,6 +155,15 @@ class PhotoNode(DjangoObjectType):
 
     def resolve_download_url(self, info):
         return self.download_url
+
+    def resolve_tile_max_dimension(self, info):
+        """Longest side in pixels of what deep-zoom tiles are cut from. Below
+        the photo's own size for a remote photo whose original has not been
+        loaded (see LoadOriginal). Never touches the bucket."""
+        from photonix.storage.library import tile_max_dimension
+
+        base_file = self.base_file
+        return tile_max_dimension(base_file) if base_file else None
 
     def resolve_color_tags(self, info):
         return self.photo_tags.filter(tag__type='C')
@@ -268,6 +281,22 @@ def library_setting_dict(library):
         'import_path': import_path.path if import_path else None,
         'delete_after_import': import_path.delete_after_import if import_path else False,
     }
+
+
+def reject_object_storage_path_change(library, source_folder=None, watch_photos=None):
+    """The source folder of an S3 library is its bucket name, and watching
+    applies only to local folders; neither may be changed from the UI.
+    Values equal to the current ones pass (the settings form always resends
+    the current source folder); None means "not submitted"."""
+    store_path = library.paths.filter(type='St', backend_type='S3').first()
+    if not store_path:
+        return
+    folder_changed = source_folder is not None and source_folder.strip() != store_path.path
+    watch_changed = watch_photos is not None and bool(watch_photos) != bool(store_path.watch_for_changes)
+    if folder_changed or watch_changed:
+        raise GraphQLError(
+            'This library is stored in object storage; its source folder and '
+            'folder watching cannot be changed here.')
 
 
 def require_library_owner(user, library_id):
@@ -800,6 +829,14 @@ class Query(graphene.ObjectType):
     def resolve_photo_file_metadata(self, info, **kwargs):
         """Return metadata for photofile."""
         photo_file = PhotoFile.objects.for_user(info.context.user).filter(id=kwargs.get('photo_file_id'))
+        if photo_file and photo_file[0].is_remote:
+            # exiftool needs the file: only answer if the original is already
+            # on this machine (spooled, or fetched for a download)
+            from photonix.storage.library import cached_original
+            local_path = cached_original(photo_file[0])
+            if local_path:
+                return {'data': PhotoMetadata(local_path).get_all(), 'ok': True}
+            return {'ok': False}
         if photo_file and os.path.exists(photo_file[0].path):
             metadata = PhotoMetadata(photo_file[0].path)
             return {
@@ -1092,6 +1129,7 @@ class UpdateLibrarySourceFolder(graphene.Mutation):
         if libraries and demo_user_locked(user):
             raise GraphQLError('Library cannot be changed in demo mode!')
         if libraries and input.get('source_folder'):
+            reject_object_storage_path_change(libraries[0], source_folder=input.source_folder)
             library_path = libraries[0].paths.filter(type='St').first()
             if not library_path:
                 return UpdateLibrarySourceFolder(ok=False, source_folder=None)
@@ -1128,6 +1166,7 @@ class UpdateLibraryWatchPhotos(graphene.Mutation):
             raise Exception('User is not the owner of library!')
         if str(input.get('watch_photos')) == 'None':
             return UpdateLibraryWatchPhotos(ok=False, watch_photos=None)
+        reject_object_storage_path_change(libraries[0], watch_photos=input.get('watch_photos'))
         watch = input.watch_photos
         libraries[0].paths.all().update(watch_for_changes=watch)
         return UpdateLibraryWatchPhotos(ok=True, watch_photos=watch)
@@ -1180,6 +1219,9 @@ class UpdateLibrary(graphene.Mutation):
         library = require_library_owner(user, input.library_id)
         if demo_user_locked(user):
             raise GraphQLError('Library cannot be changed in demo mode!')
+        if input.get('source_folder') is not None or input.get('watch_photos') is not None:
+            reject_object_storage_path_change(
+                library, source_folder=input.get('source_folder'), watch_photos=input.get('watch_photos'))
 
         name = None
         if input.get('name') is not None:
@@ -1405,9 +1447,6 @@ class CreateLibraryInput(graphene.InputObjectType):
     name = graphene.String(required=True)
     backend_type = graphene.String(required=True)
     path = graphene.String(required=True)
-    url = graphene.String(required=False)
-    s3_access_key_id = graphene.String(required=False)
-    s3_secret_key = graphene.String(required=False)
     # Only sent by the first-run onboarding wizard; the settings area omits it
     # and acts as the authenticated user without touching onboarding flags.
     user_id = graphene.ID(required=False)
@@ -1455,26 +1494,20 @@ class CreateLibrary(graphene.Mutation):
         require_library_admin(
             user, onboarding=is_onboarding and not user.has_configured_image_analysis,
             message=CANNOT_CREATE_MESSAGE)
+        if input.backend_type != 'Lo':
+            raise GraphQLError(
+                'Only local filesystem libraries can be created here. '
+                'Object storage is set up with the attach_library_storage command.')
         name = input.name.strip()
         if not name:
             raise GraphQLError('Library name cannot be blank!')
         if not input.path.strip():
             raise GraphQLError('Library path cannot be blank!')
-        path = input.path
-        if input.backend_type == 'Lo':
-            path = validate_library_path(path)
+        path = validate_library_path(input.path)
         with transaction.atomic():
             library_obj = Library.objects.create(name=name)
-            if input.backend_type == 'Lo':
-                library_path_obj = LibraryPath.objects.create(
-                    library=library_obj, type="St",
-                    backend_type=input.backend_type, path=path)
-            else:
-                library_path_obj = LibraryPath.objects.create(
-                    library=library_obj, backend_type="S3",
-                    type="St", path=input.path, url=input.get('url'),
-                    s3_access_key_id=input.s3_access_key_id,
-                    s3_secret_key=input.s3_secret_key)
+            library_path_obj = LibraryPath.objects.create(
+                library=library_obj, type="St", backend_type='Lo', path=path)
             if is_onboarding:
                 user.has_created_library = True
                 user.save(update_fields=['has_created_library'])
@@ -1853,6 +1886,47 @@ class RemovePhotosFromAlbum(graphene.Mutation):
             raise GraphQLError("Something Went wrong!")
 
 
+class LoadOriginal(graphene.Mutation):
+    """Make the full-resolution image of a remote photo available for deep zoom.
+
+    Never fetches inside the request (an original can be gigabytes and the
+    provider can be down): it queues a `load_original` task for the storage
+    processor and answers at once. `pending` is true while that runs; the
+    client asks again until `pending` is false. `ok` is false when the last
+    attempt failed. Local photos are always ok.
+    """
+
+    class Arguments:
+        photo_id = graphene.ID(required=True)
+
+    ok = graphene.Boolean(required=True)
+    pending = graphene.Boolean(required=True)
+    tile_max_dimension = graphene.Int()
+
+    @staticmethod
+    @login_required
+    def mutate(self, info, photo_id):
+        from photonix.storage.library import request_load_original, tile_max_dimension
+
+        try:
+            photo = Photo.objects.for_user(info.context.user).get(pk=photo_id)
+        except (Photo.DoesNotExist, ValueError, ValidationError):
+            raise GraphQLError('Photo not found')
+        photo_file = photo.base_file
+        if not photo_file:
+            raise GraphQLError('Photo not found')
+        if not photo_file.is_remote:
+            return LoadOriginal(ok=True, pending=False, tile_max_dimension=tile_max_dimension(photo_file))
+        if photo_file.storage_state != 'V' and not photo_file.spool_path:
+            return LoadOriginal(ok=False, pending=False, tile_max_dimension=tile_max_dimension(photo_file))
+        try:
+            _, state = request_load_original(photo_file)
+        except Exception:
+            return LoadOriginal(ok=False, pending=False, tile_max_dimension=tile_max_dimension(photo_file))
+        return LoadOriginal(ok=state != 'failed', pending=state == 'pending',
+                            tile_max_dimension=tile_max_dimension(photo_file))
+
+
 class SavePhotoFileRotation(graphene.Mutation):
     """To save photoFile rotation."""
 
@@ -1879,8 +1953,12 @@ class SavePhotoFileRotation(graphene.Mutation):
 
         if photo_file_id and rotation in [0, 90, 180, 270]:
             photofile_obj = PhotoFile.objects.for_user(info.context.user).get(id=photo_file_id)
+            # Only this column: a full save() would write back whatever
+            # storage_state / spool_path this instance read, over the
+            # progress of a remote file's upload pipeline
+            PhotoFile.objects.filter(pk=photofile_obj.pk).update(
+                user_rotation=rotation, updated_at=timezone.now())
             photofile_obj.user_rotation = rotation
-            photofile_obj.save()
 
             # Queue re-classification with delay for debouncing
             queue_reclassification_for_photo(photofile_obj.photo)
@@ -1920,3 +1998,4 @@ class Mutation(graphene.ObjectType):
     set_photos_deleted = SetPhotosDeleted.Field()
     remove_photos_from_album = RemovePhotosFromAlbum.Field()
     save_photoFile_rotation = SavePhotoFileRotation.Field()
+    load_original = LoadOriginal.Field()

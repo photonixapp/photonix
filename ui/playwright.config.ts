@@ -11,7 +11,7 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   reporter: 'html',
   use: {
-    baseURL: 'http://localhost:8888',
+    baseURL: process.env.E2E_BASE_URL ?? 'http://localhost:8888',
     trace: 'on-first-retry',
   },
   projects: [

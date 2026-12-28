@@ -2,7 +2,7 @@ import os
 import shutil
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from photonix.photos.models import Camera, Lens, Photo, PhotoFile, Tag
 from photonix.web.utils import logger
@@ -22,6 +22,11 @@ class Command(BaseCommand):
             except Exception as e:
                 logger.error(e)
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            '--include-remote', action='store_true',
+            help='Also delete the database rows of files held in object storage. The bucket is left alone.')
+
     def delete_all_photos(self):
         Camera.objects.all().delete()
         Lens.objects.all().delete()
@@ -37,4 +42,13 @@ class Command(BaseCommand):
                 pass
 
     def handle(self, *args, **options):
+        remote = PhotoFile.objects.exclude(storage_state='L').count()
+        if remote and not options['include_remote']:
+            raise CommandError(
+                f'{remote} photo file(s) are held in object storage. Nothing was deleted. '
+                'Pass --include-remote to delete their database rows; the bucket is not touched.')
         self.delete_all_photos()
+        if remote:
+            self.stdout.write(
+                f'Deleted the database rows of {remote} remote photo file(s). '
+                'The objects in the bucket were left in place.')

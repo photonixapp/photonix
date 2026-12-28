@@ -228,7 +228,7 @@ class FaceModel(BaseModel):
         # Apply rotation: EXIF + user rotation if photo_file provided
         if photo_file is not None:
             from photonix.photos.utils.rotation import apply_photo_rotation
-            image = apply_photo_rotation(image, photo_file)
+            image = apply_photo_rotation(image, photo_file, source=image_file)
         else:
             # Fallback: just apply EXIF orientation correction
             image = ImageOps.exif_transpose(image)
@@ -568,27 +568,31 @@ def run_on_photo(photo_id):
         library_id=photo and photo.library_id
     )
 
-    # Detect all faces in an image
-    photo, results = results_for_model_on_photo(model, photo_id)
+    from contextlib import nullcontext
+    from photonix.storage.library import analysis_source
 
-    # Read image data so we can align faces and create embeddings
-    path = photo_id
-    if photo:
-        path = photo.base_image_path
-        model.library_id = photo.library_id
-    image_data = Image.open(path)
+    # One image for both the detection and the alignment below; for a file in
+    # object storage it is the spool, the raw JPEG or the cached 3840 copy
+    with (analysis_source(photo.base_file) if photo else nullcontext(photo_id)) as path:
+        # Detect all faces in an image
+        photo, results = results_for_model_on_photo(model, photo_id, source_path=path if photo else None)
 
-    # Apply the same rotation predict() used so that the detected bounding
-    # boxes and keypoints line up with the bitmap we align faces from
-    if photo:
-        from photonix.photos.utils.rotation import apply_photo_rotation
-        image_data = apply_photo_rotation(image_data, photo.base_file)
-    else:
-        image_data = ImageOps.exif_transpose(image_data)
+        # Read image data so we can align faces and create embeddings
+        if photo:
+            model.library_id = photo.library_id
+        image_data = Image.open(path)
 
-    if image_data.mode != 'RGB':
-        image_data = image_data.convert('RGB')
-    image_np = np.asarray(image_data)
+        # Apply the same rotation predict() used so that the detected bounding
+        # boxes and keypoints line up with the bitmap we align faces from
+        if photo:
+            from photonix.photos.utils.rotation import apply_photo_rotation
+            image_data = apply_photo_rotation(image_data, photo.base_file, source=path)
+        else:
+            image_data = ImageOps.exif_transpose(image_data)
+
+        if image_data.mode != 'RGB':
+            image_data = image_data.convert('RGB')
+        image_np = np.asarray(image_data)
 
     # Loop over each face that was detected above
     for result in results:

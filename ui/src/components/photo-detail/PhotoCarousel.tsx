@@ -16,6 +16,9 @@ interface PhotoCarouselProps {
   showObjectBoxes?: boolean
   onRefetch?: () => void
   tagsPhotoId?: string // ID of the photo whose tags we're displaying
+  // Deep-zoom limit of the current photo (see PhotoViewer), once its data has loaded
+  tileCap?: number
+  tileVersion?: number
 }
 
 // Slot assignment: maps photoId to a stable slot number
@@ -28,7 +31,7 @@ interface SlotAssignment {
 }
 
 export const PhotoCarousel = forwardRef<HTMLDivElement, PhotoCarouselProps>(
-  function PhotoCarousel({ currentPhotoId, rotation, rotationsByPhotoId, onPhotoChange, onClick, personTags, objectTags, showPeopleBoxes, showObjectBoxes, onRefetch, tagsPhotoId }, forwardedRef) {
+  function PhotoCarousel({ currentPhotoId, rotation, rotationsByPhotoId, onPhotoChange, onClick, personTags, objectTags, showPeopleBoxes, showObjectBoxes, onRefetch, tagsPhotoId, tileCap, tileVersion }, forwardedRef) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [isZoomed, setIsZoomed] = useState(false)
 
@@ -236,6 +239,8 @@ export const PhotoCarousel = forwardRef<HTMLDivElement, PhotoCarouselProps>(
               showPeopleBoxes={isCurrent && tagsPhotoId === photoId ? showPeopleBoxes : false}
               showObjectBoxes={isCurrent && tagsPhotoId === photoId ? showObjectBoxes : false}
               onRefetch={isCurrent ? onRefetch : undefined}
+              tileCap={isCurrent && tagsPhotoId === photoId ? tileCap : undefined}
+              tileVersion={isCurrent && tagsPhotoId === photoId ? tileVersion : undefined}
             />
           </div>
         )

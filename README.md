@@ -133,6 +133,17 @@ If you're building the images yourself, the ML image has its own Dockerfile:
     make build-ml
     # equivalent to: docker build -f docker/Dockerfile.ml -t photonix-ml .
 
+## Storage
+
+A library can keep its originals and derivatives in an S3-compatible bucket (e.g. Backblaze B2),
+encrypted with age. Set `PHOTONIX_STORAGE_IDENTITY` (see `docker-compose.example.yml` for the
+other optional variables), then use the `manage.py` commands `generate_storage_identity`,
+`create_storage_location`, `test_storage_location`, `attach_library_storage`,
+`export_library_key` (back this up), `migrate_library_storage`, `storage_fsck`,
+`storage_manifest` and `export_library`, plus `system/recover_library.sh` for recovery with only
+rclone and age. The `storage_processor` process does the uploads and fetches. Setup, key backup,
+recovery and the variable reference are in [docs/storage.md](docs/storage.md).
+
 ## Developing
 
 For detailed developer documentation, see:

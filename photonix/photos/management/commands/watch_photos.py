@@ -1,4 +1,5 @@
 import asyncio
+import os
 import traceback
 from pathlib import Path
 from time import sleep
@@ -12,6 +13,37 @@ from django.core.management.base import BaseCommand
 from photonix.photos.utils.db import record_photo, move_or_rename_photo, delete_child_dir_all_photos
 from photonix.photos.models import LibraryPath
 from photonix.web.utils import logger
+
+
+WATCH_MASK = Mask.MODIFY | Mask.CREATE | Mask.DELETE | Mask.CLOSE | Mask.MOVE
+
+
+def is_inside(directory, library_path):
+    """True when `directory` is `library_path` or below it (/photos2 is not below /photos)."""
+    return directory == library_path or directory.startswith(library_path.rstrip(os.sep) + os.sep)
+
+
+def add_watches(inotify, watching, path, library_id, directories):
+    """Watch each directory and remember every watch under the library path it
+    belongs to (a library path owns one watch per subdirectory)."""
+    _, watches = watching.setdefault(path, (library_id, []))
+    for directory in directories:
+        logger.info(f'Watching path: {directory}')
+        watches.append(inotify.add_watch(directory, WATCH_MASK))
+
+
+def remove_watches(inotify, watching, current_libraries):
+    """Stop watching every library path that is no longer wanted (removed, or
+    turned into object storage by migrate_library_storage): remove all of its
+    subdirectory watches and drop the entry."""
+    for path in [p for p in watching if p not in current_libraries]:
+        logger.info(f'Removing old path: {path}')
+        _, watches = watching.pop(path)
+        for watch in watches:
+            try:
+                inotify.rm_watch(watch)
+            except OSError:
+                pass  # The directory is gone, and the kernel dropped the watch with it
 
 
 class Command(BaseCommand):
@@ -70,15 +102,9 @@ class Command(BaseCommand):
 
                     for path, id in current_libraries.items():
                         if path not in watching_libraries:
-                            for directory in get_directories_recursive(Path(path)):
-                                logger.info(f'Watching new path: {directory}')
-                                watch = inotify.add_watch(directory, Mask.MODIFY | Mask.CREATE | Mask.DELETE | Mask.CLOSE | Mask.MOVE)
-                                watching_libraries[path] = (id, watch)
+                            add_watches(inotify, watching_libraries, path, id, get_directories_recursive(Path(path)))
 
-                    for path, (id, watch) in watching_libraries.items():
-                        if path not in current_libraries:
-                            logger.info(f'Removing old path: {path}')
-                            inotify.rm_watch(watch)
+                    remove_watches(inotify, watching_libraries, current_libraries)
 
                     await asyncio.sleep(4)
 
@@ -110,10 +136,8 @@ class Command(BaseCommand):
                 elif Mask.CREATE in event.mask and event.path is not None and event.path.is_dir():
                     current_libraries = await get_libraries()
                     for path, id in current_libraries.items():
-                        for directory in get_directories_recursive(event.path):
-                            logger.info(f'Watching newly created child directory: {directory}')
-                            watch = inotify.add_watch(directory, Mask.MODIFY | Mask.CREATE | Mask.DELETE | Mask.CLOSE | Mask.MOVE)
-                            watching_libraries[path] = (id, watch)
+                        if is_inside(str(event.path), path):
+                            add_watches(inotify, watching_libraries, path, id, get_directories_recursive(event.path))
 
                 elif event.mask in [Mask.CLOSE_WRITE, Mask.MOVED_TO, Mask.DELETE, Mask.MOVED_FROM] or event.mask.value == 1073741888:
                     photo_path = event.path

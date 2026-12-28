@@ -107,3 +107,6 @@ data/photos/*.*
 .vscode/
 .playwright-mcp/
 .~lock.*#
+
+# Object storage dev credentials (docs/plans/object-storage.md M0)
+docker/storage.dev.env

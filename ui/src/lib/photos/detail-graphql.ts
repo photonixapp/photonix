@@ -3,6 +3,7 @@ import type { TypedDocumentNode } from '@apollo/client'
 import type {
   GetPhotoResponse,
   SaveRotationResponse,
+  LoadOriginalResponse,
   EditFaceTagResponse,
   BlockFaceTagResponse,
   VerifyFaceTagResponse,
@@ -22,6 +23,7 @@ export const GET_PHOTO: TypedDocumentNode<GetPhotoResponse, { id: string }> = gq
       rotation
       userRotation
       downloadUrl
+      tileMaxDimension
       location
       takenAt
       aperture
@@ -114,6 +116,21 @@ export const SAVE_ROTATION: TypedDocumentNode<
     savePhotofileRotation(photoFileId: $photoFileId, rotation: $rotation) {
       ok
       rotation
+    }
+  }
+`
+
+// Mutation to make a remote photo's full-resolution file available for deep
+// zoom. Answers at once; ask again while `pending`.
+export const LOAD_ORIGINAL: TypedDocumentNode<
+  LoadOriginalResponse,
+  { photoId: string }
+> = gql`
+  mutation LoadOriginal($photoId: ID!) {
+    loadOriginal(photoId: $photoId) {
+      ok
+      pending
+      tileMaxDimension
     }
   }
 `

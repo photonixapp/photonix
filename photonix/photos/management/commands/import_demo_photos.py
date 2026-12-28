@@ -59,7 +59,6 @@ class Command(BaseCommand):
             type='St',
             backend_type='Lo',
             path='/data/photos/',
-            url='/photos/',
         )
 
         # Link User to Library

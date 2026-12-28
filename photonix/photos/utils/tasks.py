@@ -17,13 +17,15 @@ def worker_count(env_name, cpu_divisor):
     return value if value > 0 else max(int(cpu_count() / cpu_divisor), 1)
 
 
-def requeue_stuck_tasks(task_type, age_hours=24, max_num=8):
-    # Set old, stuck or failed jobs back to Pending
+def requeue_stuck_tasks(task_type, age_hours=24, max_num=8, failed_age_hours=None):
+    # Set old, stuck or failed jobs back to Pending. Failed jobs may be
+    # retried sooner than started ones (failed_age_hours)
     cutoff = timezone.now() - timedelta(hours=age_hours)
+    failed_cutoff = cutoff if failed_age_hours is None else timezone.now() - timedelta(hours=failed_age_hours)
     for task in Task.objects.filter(type=task_type, status='S', updated_at__lt=cutoff)[:max_num]:
         task.status = 'P'
         task.save()
-    for task in Task.objects.filter(type=task_type, status='F', updated_at__lt=cutoff)[:max_num]:
+    for task in Task.objects.filter(type=task_type, status='F', updated_at__lt=failed_cutoff)[:max_num]:
         task.status = 'P'
         task.save()
 

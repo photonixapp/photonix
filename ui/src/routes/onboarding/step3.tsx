@@ -6,7 +6,6 @@ import { OnboardingCard } from '../../components/onboarding'
 import { Button, Input, Select } from '../../components/ui'
 import {
   CREATE_LIBRARY_LOCAL,
-  CREATE_LIBRARY_S3,
   type CreateLibraryResponse,
   useOnboardingStore,
   type StorageBackend,
@@ -19,37 +18,12 @@ export const Route = createFileRoute('/onboarding/step3')({
 
 const step3Schema = z.object({
   libraryName: z.string().min(3, 'Library name must be at least 3 characters'),
-  storageBackend: z.enum(['Lo', 'S3']),
+  storageBackend: z.enum(['Lo']),
   basePath: z.string().min(1, 'Base path is required'),
-  s3Server: z.string(),
-  s3Bucket: z.string(),
-  s3Path: z.string(),
-  s3PublicBaseUrl: z.string(),
-  s3AccessKey: z.string(),
-  s3SecretKey: z.string(),
-}).superRefine((data, ctx) => {
-  if (data.storageBackend === 'S3') {
-    if (!data.s3Server) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'S3 server URL is required', path: ['s3Server'] })
-    }
-    if (!data.s3Bucket) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'S3 bucket is required', path: ['s3Bucket'] })
-    }
-    if (!data.s3Path) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'S3 path is required', path: ['s3Path'] })
-    }
-    if (data.s3AccessKey.length < 20) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Access key must be at least 20 characters', path: ['s3AccessKey'] })
-    }
-    if (data.s3SecretKey.length < 40) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Secret key must be at least 40 characters', path: ['s3SecretKey'] })
-    }
-  }
 })
 
 const STORAGE_OPTIONS = [
   { value: 'Lo', label: 'Local Storage' },
-  // { value: 'S3', label: 'S3-Compatible Storage' },  // S3 backend not implemented yet
 ]
 
 function Step3CreateLibrary() {
@@ -60,53 +34,28 @@ function Step3CreateLibrary() {
   const [createLibraryLocal, { loading: loadingLocal, error: errorLocal }] =
     useMutation<CreateLibraryResponse>(CREATE_LIBRARY_LOCAL)
 
-  const [createLibraryS3, { loading: loadingS3, error: errorS3 }] =
-    useMutation<CreateLibraryResponse>(CREATE_LIBRARY_S3)
-
-  const loading = loadingLocal || loadingS3
-  const mutationError = errorLocal || errorS3
+  const loading = loadingLocal
+  const mutationError = errorLocal
 
   const form = useForm({
     defaultValues: {
       libraryName: formData.libraryName || '',
       storageBackend: (formData.storageBackend || 'Lo') as StorageBackend,
       basePath: formData.basePath || '/data/photos',
-      s3Server: formData.s3Server || '',
-      s3Bucket: formData.s3Bucket || '',
-      s3Path: formData.s3Path || '',
-      s3PublicBaseUrl: formData.s3PublicBaseUrl || '',
-      s3AccessKey: formData.s3AccessKey || '',
-      s3SecretKey: formData.s3SecretKey || '',
     },
     validators: {
       onSubmit: step3Schema,
     },
     onSubmit: async ({ value }) => {
       try {
-        let result
-
-        if (value.storageBackend === 'Lo') {
-          result = await createLibraryLocal({
-            variables: {
-              name: value.libraryName,
-              backendType: value.storageBackend,
-              path: value.basePath,
-              userId,
-            },
-          })
-        } else {
-          result = await createLibraryS3({
-            variables: {
-              name: value.libraryName,
-              backendType: value.storageBackend,
-              path: value.s3Path,
-              url: `${value.s3Server}/${value.s3Bucket}`,
-              s3AccessKeyId: value.s3AccessKey,
-              s3SecretKey: value.s3SecretKey,
-              userId,
-            },
-          })
-        }
+        const result = await createLibraryLocal({
+          variables: {
+            name: value.libraryName,
+            backendType: value.storageBackend,
+            path: value.basePath,
+            userId,
+          },
+        })
 
         if (result.data?.createLibrary.hasCreatedLibrary) {
           updateFormData(value)
@@ -187,85 +136,6 @@ function Step3CreateLibrary() {
                 </form.Field>
               )}
 
-              {storageBackend === 'S3' && (
-                <>
-                  <form.Field name="s3Server">
-                    {(field) => (
-                      <Input
-                        label="S3 Server URL"
-                        name={field.name}
-                        value={field.state.value}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                        onBlur={field.handleBlur}
-                        error={getErrorMessage(field.state.meta.errors)}
-                        placeholder="https://s3.amazonaws.com"
-                        data-testid="s3-server-input"
-                      />
-                    )}
-                  </form.Field>
-
-                  <form.Field name="s3Bucket">
-                    {(field) => (
-                      <Input
-                        label="S3 Bucket"
-                        name={field.name}
-                        value={field.state.value}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                        onBlur={field.handleBlur}
-                        error={getErrorMessage(field.state.meta.errors)}
-                        placeholder="my-photos-bucket"
-                        data-testid="s3-bucket-input"
-                      />
-                    )}
-                  </form.Field>
-
-                  <form.Field name="s3Path">
-                    {(field) => (
-                      <Input
-                        label="S3 Path"
-                        name={field.name}
-                        value={field.state.value}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                        onBlur={field.handleBlur}
-                        error={getErrorMessage(field.state.meta.errors)}
-                        placeholder="photos/"
-                        data-testid="s3-path-input"
-                      />
-                    )}
-                  </form.Field>
-
-                  <form.Field name="s3AccessKey">
-                    {(field) => (
-                      <Input
-                        label="Access Key ID"
-                        name={field.name}
-                        value={field.state.value}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                        onBlur={field.handleBlur}
-                        error={getErrorMessage(field.state.meta.errors)}
-                        placeholder="AKIAIOSFODNN7EXAMPLE"
-                        data-testid="s3-access-key-input"
-                      />
-                    )}
-                  </form.Field>
-
-                  <form.Field name="s3SecretKey">
-                    {(field) => (
-                      <Input
-                        label="Secret Access Key"
-                        name={field.name}
-                        value={field.state.value}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                        onBlur={field.handleBlur}
-                        error={getErrorMessage(field.state.meta.errors)}
-                        type="password"
-                        placeholder="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-                        data-testid="s3-secret-key-input"
-                      />
-                    )}
-                  </form.Field>
-                </>
-              )}
             </>
           )}
         </form.Subscribe>

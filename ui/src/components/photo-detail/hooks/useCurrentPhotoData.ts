@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { useApolloClient } from '@apollo/client/react'
 import { GET_PHOTO } from '../../../lib/photos/detail-graphql'
 import type { PhotoDetail } from '../../../lib/photos/detail-types'
@@ -20,13 +20,19 @@ export function useCurrentPhotoData(
   const client = useApolloClient()
   const [currentPhoto, setCurrentPhoto] = useState<PhotoDetail>(initialPhoto)
 
+  // Latest requested id; a slower response for an earlier photo is dropped
+  const requestedIdRef = useRef(currentPhotoId)
+  useEffect(() => {
+    requestedIdRef.current = currentPhotoId
+  }, [currentPhotoId])
+
   const fetchPhoto = useCallback((photoId: string) => {
     client.query<{ photo: PhotoDetail }>({
       query: GET_PHOTO,
       variables: { id: photoId },
       fetchPolicy: 'network-only',
     }).then((result) => {
-      if (result.data?.photo) {
+      if (result.data?.photo && requestedIdRef.current === photoId) {
         setCurrentPhoto(result.data.photo)
       }
     }).catch((error) => {

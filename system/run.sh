@@ -33,6 +33,7 @@ if [ "${LOW_MEMORY}" = "1" ]; then
   export GUNICORN_WORKERS="${GUNICORN_WORKERS:-2}"
   export THUMBNAIL_WORKERS="${THUMBNAIL_WORKERS:-1}"
   export RAW_WORKERS="${RAW_WORKERS:-1}"
+  export STORAGE_WORKERS="${STORAGE_WORKERS:-1}"
 fi
 
 if [ "${DEMO}" = "1" ] || [ "${SAMPLE_DATA}" = "1" ]; then

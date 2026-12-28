@@ -12,9 +12,15 @@ import { useCurrentPhotoData } from './hooks/useCurrentPhotoData'
 import { useOptimalResolution } from './hooks/useOptimalResolution'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
 import { UPDATE_PHOTO_RATING } from '../../lib/photos/graphql'
+import { LOAD_ORIGINAL } from '../../lib/photos/detail-graphql'
+import { downloadOriginal } from '../../lib/photos/download'
 import { SET_PHOTOS_DELETED } from '../../lib/photos/batch-graphql'
 import { addToast } from '../../lib/ui/store'
 import type { PhotoDetail } from '../../lib/photos/detail-types'
+
+const LOAD_ORIGINAL_POLL_MS = 1500
+// About five minutes: a raw original can take a while to fetch and convert
+const LOAD_ORIGINAL_MAX_POLLS = 200
 
 interface PhotoDetailViewProps {
   photo: PhotoDetail
@@ -103,6 +109,73 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     }
   }, [currentPhoto.id, setPhotosDeleted, navigate, client])
 
+  // Deep zoom of a remote photo stops at its working copy until the original
+  // is fetched. The server queues the fetch and answers at once, so ask again
+  // until it says it is done.
+  const [loadingOriginalId, setLoadingOriginalId] = useState<string | null>(null)
+  const [tileVersions, setTileVersions] = useState<Record<string, number>>({})
+  const mountedRef = useRef(true)
+  // The photo on screen, read inside the polling loop so it stops on a swipe
+  // (tracks the requested id: currentPhoto.id only changes once the new
+  // photo's data has loaded)
+  const currentIdRef = useRef(currentPhotoId)
+  useEffect(() => {
+    currentIdRef.current = currentPhotoId
+  }, [currentPhotoId])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const fullDimension = Math.max(currentPhoto.width, currentPhoto.height)
+  const tileCap =
+    currentPhoto.tileMaxDimension != null && currentPhoto.tileMaxDimension < fullDimension
+      ? currentPhoto.tileMaxDimension
+      : undefined
+
+  const handleLoadOriginal = useCallback(async () => {
+    const photoId = currentPhoto.id
+    setLoadingOriginalId(photoId)
+    try {
+      for (let attempt = 0; attempt < LOAD_ORIGINAL_MAX_POLLS; attempt++) {
+        if (!mountedRef.current || currentIdRef.current !== photoId) return
+        const result = await client.mutate({ mutation: LOAD_ORIGINAL, variables: { photoId } })
+        const data = result.data?.loadOriginal
+        if (!mountedRef.current || currentIdRef.current !== photoId) return
+        if (!data?.ok) throw new Error('load failed')
+        if (!data.pending) {
+          setTileVersions((prev) => ({ ...prev, [photoId]: (prev[photoId] ?? 0) + 1 }))
+          refetchCurrentPhoto()
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, LOAD_ORIGINAL_POLL_MS))
+      }
+      throw new Error('load timed out')
+    } catch {
+      if (mountedRef.current && currentIdRef.current === photoId) addToast("Couldn't load the original. Try again.")
+    } finally {
+      if (mountedRef.current) setLoadingOriginalId((id) => (id === photoId ? null : id))
+    }
+  }, [currentPhoto.id, client, refetchCurrentPhoto])
+
+  // Ids of the photos whose download is being prepared. Swiping away doesn't
+  // cancel a download; leaving the photo view does.
+  const [downloadingIds, setDownloadingIds] = useState<string[]>([])
+  const handleDownload = useCallback(async () => {
+    const { id, downloadUrl } = currentPhoto
+    if (!downloadUrl) return
+    setDownloadingIds((ids) => [...ids, id])
+    try {
+      await downloadOriginal(downloadUrl, () => !mountedRef.current)
+    } catch {
+      if (mountedRef.current) addToast("Couldn't download the original. Try again in a few minutes.")
+    } finally {
+      if (mountedRef.current) setDownloadingIds((ids) => ids.filter((other) => other !== id))
+    }
+  }, [currentPhoto])
+
   const toggleInfo = useCallback(() => {
     setShowInfo((prev) => !prev)
   }, [])
@@ -176,10 +249,19 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
           onBack={goToHome}
           onRotateCW={rotateClockwise}
           onRotateCCW={rotateCounterClockwise}
-          downloadUrl={photo.downloadUrl}
+          download={
+            currentPhoto.downloadUrl
+              ? { pending: downloadingIds.includes(currentPhoto.id), onClick: handleDownload }
+              : null
+          }
           showInfo={showInfo}
           onToggleInfo={toggleInfo}
           onDelete={handleDelete}
+          loadOriginal={
+            tileCap !== undefined
+              ? { pending: loadingOriginalId === currentPhoto.id, onClick: handleLoadOriginal }
+              : undefined
+          }
         />
       )}
 
@@ -199,6 +281,8 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
           showObjectBoxes={showObjectBoxes}
           tagsPhotoId={currentPhoto.id}
           onRefetch={refetchCurrentPhoto}
+          tileCap={tileCap}
+          tileVersion={tileVersions[currentPhoto.id] ?? 0}
         />
 
         {/* Navigation arrows */}

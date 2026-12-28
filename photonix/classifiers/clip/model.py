@@ -134,7 +134,7 @@ class ClipModel(BaseModel):
         # as the object/face classifiers do before their preprocessing.
         if photo_file is not None:
             from photonix.photos.utils.rotation import apply_photo_rotation
-            image = apply_photo_rotation(image, photo_file)
+            image = apply_photo_rotation(image, photo_file, source=image_file)
         else:
             image = PILImageOps.exif_transpose(image)
 
@@ -318,7 +318,10 @@ def run_on_photo(photo_id):
     model = get_model_manager().get_model('clip', ClipModel)
 
     if photo:
-        embedding = model.predict(photo.base_image_path, photo_file=photo.base_file)
+        from photonix.storage.library import analysis_source
+
+        with analysis_source(photo.base_file) as path:
+            embedding = model.predict(path, photo_file=photo.base_file)
         from photonix.photos.models import PhotoEmbedding
         PhotoEmbedding.objects.update_or_create(
             photo=photo,

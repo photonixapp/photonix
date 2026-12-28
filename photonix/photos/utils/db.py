@@ -5,6 +5,7 @@ import os, time
 import re
 import subprocess
 
+from django.db import transaction
 from PIL import Image, UnidentifiedImageError
 
 utc = timezone.utc
@@ -45,7 +46,7 @@ def record_photo(path, library, inotify_event_type=None):
     # gone from disk so any filesystem access would raise FileNotFoundError
     if inotify_event_type in ['DELETE', 'MOVED_FROM']:
         try:
-            photo_file = PhotoFile.objects.get(path=path)
+            photo_file = PhotoFile.objects.get(path=path, storage_state='L')
         except PhotoFile.DoesNotExist:
             return True
         return delete_photo_record(photo_file)
@@ -67,6 +68,47 @@ def record_photo(path, library, inotify_event_type=None):
         return 'SKIPPED'
 
     logger.info(f'Recording photo {path}')
+    return _record_photo_metadata(path, library_id, path, mimetype, file_modified_at, photo_file)
+
+
+def record_remote_photo(spool_path, library, logical_path, sha256, delete_source=False):
+    """Record a file that is about to be stored in object storage.
+
+    The metadata is read from the local file at spool_path; the PhotoFile
+    gets the logical path (YYYY/MM/DD/name), state 'S' and a store_original
+    task. Returns the Photo, or None when the file isn't a supported type.
+    """
+    if type(library) == Library:
+        library_id = library.id
+    else:
+        library_id = str(library)
+
+    mimetype = get_mimetype(spool_path)
+
+    if not is_image(spool_path) and not mimetype in MIMETYPE_WHITELIST and subprocess.run(['dcraw', '-i', spool_path]).returncode:
+        logger.error(f'File is not a supported type: {spool_path} ({mimetype})')
+        return None
+
+    file_modified_at = datetime.fromtimestamp(os.stat(spool_path).st_mtime, tz=utc)
+
+    logger.info(f'Recording photo {spool_path} as {logical_path}')
+    with transaction.atomic():
+        remote_fields = dict(
+            storage_state='S', spool_path=os.path.realpath(spool_path), sha256=sha256,
+            bytes=os.stat(spool_path).st_size, delete_source=delete_source)
+        photo_file = PhotoFile()
+        photo = _record_photo_metadata(
+            spool_path, library_id, logical_path, mimetype, file_modified_at, photo_file,
+            remote_fields=remote_fields)
+        Task(type='store_original', subject_id=photo_file.id, library_id=library_id).save()
+    return photo
+
+
+def _record_photo_metadata(path, library_id, logical_path, mimetype, file_modified_at, photo_file, remote_fields=None):
+    """Read the file's metadata and create or find the Photo, Camera, Lens and
+    tags, then save the PhotoFile. `path` is the local file to read;
+    `logical_path` is what the PhotoFile records (the same as path for local
+    files)."""
     metadata = PhotoMetadata(path)
     date_taken = None
     possible_date_keys = ['Create Date', 'Date/Time Original', 'Date Time Original', 'Date/Time', 'Date Time', 'GPS Date/Time', 'File Modification Date/Time']
@@ -122,11 +164,11 @@ def record_photo(path, library, inotify_event_type=None):
         # (issue #347).
         photo_set = Photo.objects.filter(library_id=library_id, taken_at=date_taken)
         for photo_entry in photo_set:
-            if photo_entry.files.filter(path=path).exists():
+            if photo_entry.files.filter(path=logical_path).exists():
                 photo = photo_entry
                 break
         if not photo:
-            file_stem = os.path.splitext(os.path.basename(path))[0]
+            file_stem = os.path.splitext(os.path.basename(logical_path))[0]
             for photo_entry in photo_set:
                 for photo_file_entry in photo_entry.files.all():
                     if os.path.splitext(os.path.basename(photo_file_entry.path))[0] == file_stem:
@@ -192,9 +234,12 @@ def record_photo(path, library, inotify_event_type=None):
         # Note: must not reuse the photo_file variable here or the new file
         # below would overwrite an existing PhotoFile row instead of being
         # added as an additional file of this photo
-        for existing_photo_file in photo.files.all():
-            if not os.path.exists(existing_photo_file.path):
-                existing_photo_file.delete()
+        # Only local files: a remote file has no local path, so a missing
+        # path says nothing about whether it still exists.
+        if not remote_fields:
+            for existing_photo_file in photo.files.filter(storage_state='L'):
+                if not os.path.exists(existing_photo_file.path):
+                    existing_photo_file.delete()
 
     # Store original file dimensions (pre-rotation). Display dimensions are
     # calculated at query time by swapping based on total rotation.
@@ -213,7 +258,7 @@ def record_photo(path, library, inotify_event_type=None):
 
     # Save PhotoFile
     photo_file.photo = photo
-    photo_file.path = path
+    photo_file.path = logical_path
     photo_file.width = width
     photo_file.height = height
     photo_file.exif_rotation = exif_rotation
@@ -221,6 +266,8 @@ def record_photo(path, library, inotify_event_type=None):
     photo_file.file_modified_at = file_modified_at
     photo_file.bytes = os.stat(path).st_size
     photo_file.preferred = False  # TODO
+    for field, value in (remote_fields or {}).items():
+        setattr(photo_file, field, value)
     photo_file.save()
 
     # Create task to ensure JPEG version of file exists (used for thumbnailing, analysing etc.)
@@ -256,7 +303,7 @@ def move_or_rename_photo(photo_old_path, photo_new_path, library_id):
 
 def delete_child_dir_all_photos(directory_path, library_id):
     """When a child directory deleted it delete all the photo records of that directory."""
-    for photo_file_obj in PhotoFile.objects.filter(path__startswith=directory_path):
+    for photo_file_obj in PhotoFile.objects.filter(path__startswith=directory_path, storage_state='L'):
         delete_photofile_and_photo_record(photo_file_obj)
     Tag.objects.filter(photo_tags=None).delete()
     Camera.objects.filter(photos=None).delete()
@@ -297,10 +344,12 @@ def _cleanup_photofile_thumbnails(photo_file_obj):
 def cleanup_orphaned_photofiles(library=None):
     """Remove PhotoFile records whose source files no longer exist on disk,
     along with their cached thumbnails. Also removes Photo records that
-    have no remaining PhotoFiles."""
+    have no remaining PhotoFiles. Only considers local files
+    (storage_state='L'): a remote file has no local path, and a missing path
+    must never delete its row."""
     from photonix.photos.models import PhotoFile, Photo, Tag, Camera, Lens
 
-    photofiles = PhotoFile.objects.all()
+    photofiles = PhotoFile.objects.filter(storage_state='L')
     if library:
         photofiles = photofiles.filter(photo__library=library)
 
