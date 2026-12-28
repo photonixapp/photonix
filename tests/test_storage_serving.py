@@ -723,6 +723,7 @@ def test_download_of_uncached_original_is_queued_then_served_with_its_name(aws, 
     body = response.content.decode()
     assert 'Preparing your download' in body and 'http-equiv="refresh"' in body
     assert Client().get(url).status_code == 202  # a refresh
+    assert Client().head(url).status_code == 202  # what the UI polls with
     tasks = Task.objects.filter(type='fetch_original', subject_id=pf.id)
     assert tasks.count() == 1 and tasks.get().status == 'P'
     assert not any(Path(settings.SCRATCH_DIR, 'originals').glob('*')) if Path(settings.SCRATCH_DIR, 'originals').exists() else True

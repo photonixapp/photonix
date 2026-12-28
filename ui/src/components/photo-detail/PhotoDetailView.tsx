@@ -13,6 +13,7 @@ import { useOptimalResolution } from './hooks/useOptimalResolution'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
 import { UPDATE_PHOTO_RATING } from '../../lib/photos/graphql'
 import { LOAD_ORIGINAL } from '../../lib/photos/detail-graphql'
+import { downloadOriginal } from '../../lib/photos/download'
 import { SET_PHOTOS_DELETED } from '../../lib/photos/batch-graphql'
 import { addToast } from '../../lib/ui/store'
 import type { PhotoDetail } from '../../lib/photos/detail-types'
@@ -159,6 +160,22 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     }
   }, [currentPhoto.id, client, refetchCurrentPhoto])
 
+  // Ids of the photos whose download is being prepared. Swiping away doesn't
+  // cancel a download; leaving the photo view does.
+  const [downloadingIds, setDownloadingIds] = useState<string[]>([])
+  const handleDownload = useCallback(async () => {
+    const { id, downloadUrl } = currentPhoto
+    if (!downloadUrl) return
+    setDownloadingIds((ids) => [...ids, id])
+    try {
+      await downloadOriginal(downloadUrl, () => !mountedRef.current)
+    } catch {
+      if (mountedRef.current) addToast("Couldn't download the original. Try again in a few minutes.")
+    } finally {
+      if (mountedRef.current) setDownloadingIds((ids) => ids.filter((other) => other !== id))
+    }
+  }, [currentPhoto])
+
   const toggleInfo = useCallback(() => {
     setShowInfo((prev) => !prev)
   }, [])
@@ -232,7 +249,11 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
           onBack={goToHome}
           onRotateCW={rotateClockwise}
           onRotateCCW={rotateCounterClockwise}
-          downloadUrl={photo.downloadUrl}
+          download={
+            currentPhoto.downloadUrl
+              ? { pending: downloadingIds.includes(currentPhoto.id), onClick: handleDownload }
+              : null
+          }
           showInfo={showInfo}
           onToggleInfo={toggleInfo}
           onDelete={handleDelete}

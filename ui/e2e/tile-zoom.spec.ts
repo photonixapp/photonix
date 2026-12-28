@@ -493,6 +493,41 @@ Task.objects.filter(type='load_original', subject_id=pf.id).delete()
     await expect(button).toBeEnabled()
   })
 
+  test('downloading waits for the original instead of saving the preparing page', async ({ page }) => {
+    // The original is on the server; only the first ask is answered "preparing".
+    // (page.route doesn't see the download itself, so that part is real.)
+    runDjangoCommand(DROP_REMOTE_ORIGINAL(remotePhotoId))
+    let heads = 0
+    await page.route(`**/download/${remotePhotoId}/`, async (route) => {
+      heads += 1
+      if (heads === 1) {
+        await route.fulfill({ status: 202, contentType: 'text/html', body: '<p>Preparing your download</p>' })
+      } else {
+        await route.continue()
+      }
+    })
+    await login(page)
+    await page.goto(`/photo/${remotePhotoId}`)
+    const button = page.getByTestId('download-original')
+    await expect(button).toBeVisible({ timeout: 15000 })
+    const downloading = page.waitForEvent('download')
+    await button.click()
+    await expect(button).toBeDisabled()
+    const download = await downloading
+    expect(heads).toBeGreaterThanOrEqual(2)
+    expect(download.suggestedFilename()).toBe('e2e-remote-large.jpg')
+    await expect(button).toBeEnabled()
+  })
+
+  test('a download that is not available shows a toast', async ({ page }) => {
+    await page.route(`**/download/${remotePhotoId}/`, (route) => route.fulfill({ status: 503, body: 'no' }))
+    await login(page)
+    await page.goto(`/photo/${remotePhotoId}`)
+    await page.getByTestId('download-original').click()
+    await expect(page.getByText("Couldn't download the original. Try again in a few minutes.")).toBeVisible()
+    await expect(page.getByTestId('download-original')).toBeEnabled()
+  })
+
   test('a local photo never shows the button, however large', async ({ page }) => {
     await login(page)
     const dimension = page.waitForResponse(

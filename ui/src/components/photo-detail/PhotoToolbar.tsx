@@ -14,7 +14,8 @@ interface PhotoToolbarProps {
   onBack: () => void
   onRotateCW: () => void
   onRotateCCW: () => void
-  downloadUrl: string | null
+  // Null when the photo has no download
+  download: { pending: boolean; onClick: () => void } | null
   showInfo: boolean
   onToggleInfo: () => void
   onDelete: () => void
@@ -26,7 +27,7 @@ export function PhotoToolbar({
   onBack,
   onRotateCW,
   onRotateCCW,
-  downloadUrl,
+  download,
   showInfo,
   onToggleInfo,
   onDelete,
@@ -81,15 +82,21 @@ export function PhotoToolbar({
           </button>
         )}
 
-        {downloadUrl && (
-          <a
-            href={downloadUrl}
-            download
-            className="p-2 text-white/90 hover:text-white transition-colors cursor-pointer"
-            title="Download original"
+        {download && (
+          <button
+            onClick={download.onClick}
+            disabled={download.pending}
+            aria-label={download.pending ? 'Preparing download' : 'Download original'}
+            className="p-2 text-white/90 hover:text-white disabled:opacity-70 disabled:cursor-default transition-colors cursor-pointer"
+            title={download.pending ? 'Preparing your download…' : 'Download original'}
+            data-testid="download-original"
           >
-            <Download className="w-6 h-6" />
-          </a>
+            {download.pending ? (
+              <Loader2 className="w-6 h-6 animate-spin" />
+            ) : (
+              <Download className="w-6 h-6" />
+            )}
+          </button>
         )}
 
         <button
