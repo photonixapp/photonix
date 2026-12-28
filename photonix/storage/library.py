@@ -455,6 +455,57 @@ def verified_object_present(pf):
     return info is not None and info.size == pf.stored_bytes
 
 
+def _spool_intact(pf):
+    """True when the row's spool file is still there and still the recorded bytes."""
+    return (bool(pf.spool_path) and os.path.isfile(pf.spool_path)
+            and os.path.getsize(pf.spool_path) == pf.bytes
+            and sha256_file(pf.spool_path) == pf.sha256)
+
+
+def reattach_lost_original(pf, source, delete_source=False):
+    """Give a row whose original is lost a new source, and queue its upload.
+
+    Lost means nothing can finish or serve the row: it is not verified (S or U)
+    and its spool file is gone or changed, or it is verified (V) but its object
+    is missing from the bucket or the wrong size. `source` must be a local file
+    with the row's sha256 (store_original hashes it again before uploading).
+    Returns True if the row was repaired, False if it did not need it. Raises
+    if the bucket can't be asked: an outage must never look like a lost object.
+    """
+    from photonix.photos.models import PhotoFile, Task
+
+    intact = _spool_intact(pf)
+    if pf.storage_state == 'V':
+        if verified_object_present(pf):
+            return False
+    elif pf.storage_state not in ('S', 'U') or intact:
+        return False
+
+    # A U row stays U: store_original re-verifies its object, and uploads the
+    # new source only if that fails
+    fields = {'storage_state': 'S', 'stored_bytes': None, 'stored_multipart': False} if pf.storage_state == 'V' else {}
+    if not intact:
+        # An ordinary import row from here on: backing out a migration must not
+        # turn it into a local file at the import folder's path
+        fields.update(spool_path=os.path.realpath(source), delete_source=delete_source,
+                      migration_owned=False, migration_source_path='')
+    # Matches only the state judged above: the storage processor may have
+    # finished and swept the row meanwhile
+    if not _touch(PhotoFile.objects.filter(pk=pf.pk, storage_state=pf.storage_state, spool_path=pf.spool_path),
+                  **fields):
+        return False
+
+    # Run again what failed for want of the source, now rather than in a day
+    now = timezone.now()
+    for task_type, subject_id in (('store_original', pf.id), ('process_raw', pf.id),
+                                  ('generate_thumbnails', pf.photo_id)):
+        Task.objects.filter(type=task_type, subject_id=subject_id, status='F').update(
+            status='P', started_at=None, finished_at=None, updated_at=now)
+    if not Task.objects.filter(type='store_original', subject_id=pf.id, status='P').exists():
+        Task(type='store_original', subject_id=pf.id, library=pf.photo.library).save()
+    return True
+
+
 def _skip(pf, message):
     if pf.id not in _sweep_skipped:
         logger.error(message)

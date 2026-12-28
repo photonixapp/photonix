@@ -1079,3 +1079,104 @@ def test_sweep_with_many_backed_off_rows_filters_in_python(aws, source, monkeypa
     with mock.patch.object(storage_library, '_sweep_one', wraps=storage_library._sweep_one) as one:
         assert sweep_spool(batch=4) == 0
         assert one.call_count == 0
+
+
+# --- Importing again repairs a lost original ----------------------------------
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('kind', ['jpeg', 'raw'])
+def test_reimport_repairs_a_row_whose_source_vanished_before_the_upload(aws, source, tmp_path, kind):
+    library, _ = attach()
+    name = 'tree.jpg' if kind == 'jpeg' else 'synthetic.dng'
+    make = make_jpeg if kind == 'jpeg' else (lambda directory: build_synthetic_dng(str(directory / name)))
+    make(source)
+    data = (source / name).read_bytes()
+    import_photos_to_remote_library(str(source), library)
+    os.unlink(source / name)
+    run_pipeline()
+    assert PhotoFile.objects.get().storage_state == 'S'
+    assert keys(aws) == []
+
+    other = tmp_path / 'other'
+    other.mkdir()
+    (other / name).write_bytes(data)
+    assert import_photos_to_remote_library(str(other), library, delete_after_import=True) == (1, 0, 0)
+    assert (other / name).exists()  # nothing is deleted before V
+    run_pipeline()
+
+    pf = PhotoFile.objects.get()
+    assert pf.storage_state == 'V'
+    assert pf.derivatives_stored_version == THUMBNAILER_VERSION
+    assert len(keys(aws)) == 4
+    assert sweep_spool() == 1
+    assert not (other / name).exists()
+
+
+@pytest.mark.django_db
+def test_reimport_repairs_a_row_whose_unstored_source_was_replaced(aws, source, tmp_path):
+    library, _ = attach()
+    jpeg = make_jpeg(source)
+    import_photos_to_remote_library(str(source), library)
+    jpeg.write_bytes(b'x' * jpeg.stat().st_size)  # same size, other bytes
+    other = tmp_path / 'other'
+    other.mkdir()
+    good = make_jpeg(other)
+    assert import_photos_to_remote_library(str(other), library) == (1, 0, 0)
+    assert PhotoFile.objects.get().spool_path == str(good)
+    assert Task.objects.filter(type='store_original').count() == 1  # still pending, not doubled
+    run_stores()
+    assert PhotoFile.objects.get().storage_state == 'V'
+
+
+@pytest.mark.django_db
+def test_reimport_stores_an_original_whose_object_is_gone(aws, source, tmp_path):
+    library, location = attach()
+    make_jpeg(source)
+    import_photos_to_remote_library(str(source), library, delete_after_import=True)
+    run_pipeline()
+    assert sweep_spool() == 1
+    pf = PhotoFile.objects.get()
+    key = object_key(library.id, 'originals', pf.id)
+    get_backend(location).delete(key)
+
+    other = tmp_path / 'other'
+    other.mkdir()
+    make_jpeg(other)
+    assert import_photos_to_remote_library(str(other), library) == (1, 0, 0)
+    run_stores()
+    pf.refresh_from_db()
+    assert pf.storage_state == 'V'
+    assert get_backend(location).head(key).size == pf.stored_bytes
+    # A healthy row is an ordinary duplicate again
+    assert import_photos_to_remote_library(str(other), library) == (0, 1, 0)
+
+
+@pytest.mark.django_db
+def test_reimport_during_an_outage_changes_nothing(aws, source, tmp_path):
+    library, _ = attach()
+    make_jpeg(source)
+    import_photos_to_remote_library(str(source), library)
+    run_pipeline()
+    other = tmp_path / 'other'
+    other.mkdir()
+    duplicate = make_jpeg(other)
+    with mock.patch('photonix.storage.library.verified_object_present', side_effect=OSError('down')):
+        result = import_photos_to_remote_library(str(other), library, delete_after_import=True)
+    assert result == (0, 1, 0)
+    assert duplicate.exists()
+    assert PhotoFile.objects.get().storage_state == 'V'
+
+
+@pytest.mark.django_db
+def test_reattach_leaves_a_row_that_was_stored_and_swept_meanwhile(aws, source, tmp_path):
+    library, _ = attach()
+    make_jpeg(source)
+    import_photos_to_remote_library(str(source), library, delete_after_import=True)
+    stale = PhotoFile.objects.select_related('photo__library').get()
+    run_pipeline()
+    assert sweep_spool() == 1
+    other = tmp_path / 'other'
+    other.mkdir()
+    assert not storage_library.reattach_lost_original(stale, str(make_jpeg(other)))
+    pf = PhotoFile.objects.get()
+    assert (pf.storage_state, pf.spool_path) == ('V', '')

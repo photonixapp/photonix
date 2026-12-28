@@ -195,6 +195,17 @@ def _import_one_remote_file(filepath, fn, library, sha256, delete_after_import):
 
     existing = PhotoFile.objects.filter(photo__library=library, sha256=sha256).first()
     if existing:
+        from photonix.storage.library import reattach_lost_original
+        # Bytes the library has a row for but no longer has: this file is the
+        # copy to store, not a duplicate
+        try:
+            repaired = reattach_lost_original(existing, filepath, delete_source=delete_after_import)
+        except Exception as e:
+            print('DUPLICATE (COULD NOT CHECK THE STORED COPY: {})  {}'.format(e, filepath))
+            return 'duplicate_pending'
+        if repaired:
+            print('IMPORTED (REPLACES A LOST ORIGINAL)  {} -> {}'.format(filepath, existing.path))
+            return 'imported'
         same_file = bool(existing.spool_path) and os.path.exists(existing.spool_path) and os.path.samefile(existing.spool_path, filepath)
         if delete_after_import and existing.storage_state == 'V' and not same_file:
             from photonix.storage.library import source_safe_to_delete, verified_object_present
@@ -244,7 +255,9 @@ def import_photos_to_remote_library(orig, library, delete_after_import=False):
     later, by the storage processor, only if delete_after_import is set and
     only once the upload is verified. A file whose bytes are already in the
     library is skipped; its source is deleted (with the flag) only when the
-    existing copy is itself verified and is not this very file.
+    existing copy is itself verified and is not this very file. If the library
+    has a row for the bytes but has lost them (the source went away before the
+    upload, or the object is gone), the file becomes that row's new source.
     '''
     from photonix.storage.library import sha256_file
 
