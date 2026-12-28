@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Camera, Lens, Library, LibraryUser, LibraryPath, Photo, PhotoFile, PhotoTag, StorageLocation, Tag
+from .models import Camera, Lens, Library, LibraryUser, LibraryPath, Photo, PhotoFile, PhotoTag, StorageLocation, Tag, remote_library_delete_message
 
 
 class VersionedAdmin(admin.ModelAdmin):
@@ -34,6 +34,13 @@ class LibraryAdmin(VersionedAdmin):
             'fields': ('name', 'classification_color_enabled', 'classification_location_enabled', 'classification_style_enabled', 'classification_object_enabled', 'classification_face_enabled', 'classification_event_enabled', 'classification_clip_enabled','setup_stage_completed'),
         }),
     ) + VersionedAdmin.fieldsets
+
+    def get_deleted_objects(self, objs, request):
+        """List libraries that still have files in object storage as protected,
+        so the confirmation page explains it and has no delete button."""
+        to_delete, model_count, perms_needed, protected = super().get_deleted_objects(objs, request)
+        blocked = [remote_library_delete_message(library) for library in objs if library.has_remote_files()]
+        return to_delete, model_count, perms_needed, list(protected) + blocked
 
 
 class CameraAdmin(VersionedAdmin):

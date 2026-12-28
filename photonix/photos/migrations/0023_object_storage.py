@@ -108,7 +108,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='librarypath',
             name='storage_location',
-            field=models.ForeignKey(blank=True, null=True, on_delete=django.db.models.deletion.PROTECT, related_name='library_paths', to='photos.storagelocation'),
+            field=models.ForeignKey(blank=True, null=True, on_delete=django.db.models.deletion.RESTRICT, related_name='library_paths', to='photos.storagelocation'),
         ),
         migrations.RunPython(mark_existing_files_local, refuse_if_remote_files),
     ]

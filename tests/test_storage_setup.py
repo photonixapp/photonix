@@ -10,10 +10,11 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection
+from django.db import connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 from moto import mock_aws
 
 from photonix.photos.models import Library, LibraryPath, Photo, PhotoFile, StorageLocation
@@ -709,3 +710,53 @@ def test_storage_location_key_fields_read_only_once_in_use():
     for name in ('backend', 'endpoint_url', 'region', 'bucket', 'prefix', 'addressing_style', 'encrypted'):
         assert name in locked
     assert 'name' not in locked and 'access_key_id' not in locked
+
+
+# --- Deleting a library that holds the only stored key ---
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('dedicated', [True, False])
+def test_library_with_remote_files_cannot_be_deleted(dedicated):
+    from django.db.models import ProtectedError
+
+    library, location = LibraryFactory(), make_location()
+    if dedicated:
+        StorageLocation.objects.filter(pk=location.pk).update(library=library)
+    LibraryPath.objects.create(library=library, type='St', backend_type='S3', path=BUCKET, storage_location=location)
+    photo = Photo.objects.create(library=library)
+    PhotoFile.objects.create(photo=photo, path='2020/01/01/a.jpg', mimetype='image/jpeg', bytes=1,
+                             file_modified_at=timezone.now(), storage_state='V')
+    for delete in (library.delete, Library.objects.filter(pk=library.pk).delete):
+        with pytest.raises(ProtectedError, match='export_library_key'), transaction.atomic():
+            delete()
+    assert PhotoFile.objects.count() == 1
+
+    # Without remote files it goes, with a location of its own but not a shared one
+    PhotoFile.objects.update(storage_state='L')
+    Library.objects.get(pk=library.pk).delete()
+    assert StorageLocation.objects.filter(pk=location.pk).exists() is not dedicated
+
+
+@pytest.mark.django_db
+def test_location_in_use_cannot_be_deleted():
+    from django.db.models import RestrictedError
+
+    library, location = LibraryFactory(), make_location()
+    LibraryPath.objects.create(library=library, type='St', backend_type='S3', path=BUCKET, storage_location=location)
+    with pytest.raises(RestrictedError):
+        location.delete()
+
+
+@pytest.mark.django_db
+def test_admin_explains_why_a_remote_library_cannot_be_deleted(admin_client):
+    library = LibraryFactory()
+    photo = Photo.objects.create(library=library)
+    PhotoFile.objects.create(photo=photo, path='2020/01/01/a.jpg', mimetype='image/jpeg', bytes=1,
+                             file_modified_at=timezone.now(), storage_state='V')
+    url = f'/admin/photos/library/{library.pk}/delete/'
+    page = admin_client.get(url).content.decode()
+    assert 'export_library_key' in page and 'name="post"' not in page
+    assert admin_client.post(url, {'post': 'yes'}).status_code == 200
+    action = {'action': 'delete_selected', '_selected_action': str(library.pk), 'post': 'yes'}
+    assert admin_client.post('/admin/photos/library/', action).status_code == 200
+    assert Library.objects.filter(pk=library.pk).exists()

@@ -3,6 +3,8 @@ from pathlib import Path
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import models, transaction
+from django.db.models.signals import pre_delete
+from django.dispatch import receiver
 from django.utils import timezone
 
 from photonix.common.models import UUIDModel, VersionedModel
@@ -70,6 +72,9 @@ class Library(UUIDModel, VersionedModel):
             if not f.primary_key and f.name not in self.KEY_FIELDS]
         models.Model.save(self, update_fields=update_fields)
 
+    def has_remote_files(self):
+        return PhotoFile.objects.filter(photo__library=self).exclude(storage_state='L').exists()
+
     class Meta:
         verbose_name_plural = 'Libraries'
 
@@ -82,6 +87,19 @@ class Library(UUIDModel, VersionedModel):
 
     def get_library_path_store(self):
         return self.paths.filter(type='St')[0]
+
+
+def remote_library_delete_message(library):
+    return (f'Library {library.name} has photos in object storage, and deleting it would destroy the key that '
+            f'decrypts them. Move them out first (migrate_library_storage {library.id} --to local:<directory>), '
+            f'or export the key (export_library_key {library.id}) and delete its photos')
+
+
+@receiver(pre_delete, sender=Library)
+def refuse_to_delete_remote_library(sender, instance, **kwargs):
+    # A signal rather than Library.delete(), which queryset deletes never call
+    if instance.has_remote_files():
+        raise models.ProtectedError(remote_library_delete_message(instance), {instance})
 
 
 LIBRARY_PATH_TYPE_CHOICES = (
@@ -129,7 +147,9 @@ class LibraryPath(UUIDModel, VersionedModel):
     path = models.CharField(max_length=128, help_text='Path for storing photos - local path or bucket name')
     delete_after_import = models.BooleanField(default=False, help_text='Remove the photo from import_path after import succeeded?')
     watch_for_changes = models.BooleanField(default=False, help_text='Watch import_path for local filesystem changes?')
-    storage_location = models.ForeignKey(StorageLocation, null=True, blank=True, on_delete=models.PROTECT, related_name='library_paths')
+    # RESTRICT, not PROTECT: a location in use can't be deleted on its own, but
+    # one that belongs to a library goes with it when the library is deleted
+    storage_location = models.ForeignKey(StorageLocation, null=True, blank=True, on_delete=models.RESTRICT, related_name='library_paths')
 
     def rescan(self):
         from photonix.photos.utils.organise import import_photos_in_place
