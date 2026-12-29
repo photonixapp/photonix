@@ -2,6 +2,7 @@ import { createFileRoute, useNavigate, redirect } from '@tanstack/react-router'
 import { useState, useEffect, type FormEvent } from 'react'
 import { useQuery } from '@apollo/client/react'
 import { useAuth } from '../lib/auth/auth-context'
+import { safeNext } from '../lib/auth/safe-next'
 import {
   ENVIRONMENT,
   type EnvironmentResponse,
@@ -10,11 +11,12 @@ import {
 
 export const Route = createFileRoute('/login')({
   validateSearch: (search: Record<string, unknown>) => ({
-    next: (search.next as string) || '/',
+    next: safeNext(search.next),
   }),
-  beforeLoad: ({ context }) => {
+  beforeLoad: ({ context, search }) => {
     if (context.auth.isAuthenticated) {
-      throw redirect({ to: '/' })
+      // `href`, not `to`: the target may carry its own search parameters
+      throw redirect({ href: search.next, replace: true })
     }
   },
   component: LoginPage,
@@ -80,7 +82,7 @@ function LoginPage() {
     const result = await login(username, password)
 
     if (result.success) {
-      navigate({ to: next })
+      navigate({ href: next, replace: true })
     } else {
       setError(result.error || 'Login failed')
       setIsSubmitting(false)

@@ -53,9 +53,9 @@ const CLASSIFIERS = [
   },
   {
     key: 'classificationClipEnabled' as const,
-    label: 'Semantic Search (CLIP)',
+    label: 'Search by description',
     description:
-      'Search photos by describing them in natural language. Downloads a ~340 MB model.',
+      'Find photos by describing them, such as “a dog on a beach”. Downloads a ~340 MB model.',
   },
 ]
 

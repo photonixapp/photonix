@@ -79,7 +79,7 @@ const TASKS: TaskConfig[] = [
   },
   {
     key: 'classifyClip',
-    title: 'Indexing for semantic search',
+    title: 'Preparing search by description',
     settingKey: 'classificationClipEnabled',
     mutation: UPDATE_CLIP_ENABLED,
   },
