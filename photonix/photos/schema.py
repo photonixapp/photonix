@@ -16,6 +16,7 @@ from graphql_jwt.decorators import login_required
 from graphql import GraphQLError
 
 from photonix.accounts.schema import UserType
+from photonix.accounts.sessions import SETUP_LIBRARY_KEY, get_setup_user
 from photonix.photos.utils.library_paths import (
     CANNOT_CREATE_MESSAGE, require_library_admin, validate_library_path)
 from photonix.photos.utils.tasks import count_remaining_task
@@ -829,6 +830,17 @@ class Query(graphene.ObjectType):
             "classify_clip": count_remaining_task('classify.clip')}
 
 
+def validate_library_name(name):
+    """Return the stripped name, or raise GraphQLError."""
+    name = name.strip()
+    if not name:
+        raise GraphQLError('Library name cannot be blank!')
+    max_length = Library._meta.get_field('name').max_length
+    if len(name) > max_length:
+        raise GraphQLError(f'Library name is too long (maximum {max_length} characters)!')
+    return name
+
+
 class LibraryInput(graphene.InputObjectType):
     """LibraryInput to take input of library fields from frontend."""
 
@@ -1183,9 +1195,7 @@ class UpdateLibrary(graphene.Mutation):
 
         name = None
         if input.get('name') is not None:
-            name = input.name.strip()
-            if not name:
-                raise GraphQLError('Library name cannot be blank!')
+            name = validate_library_name(input.name)
 
         store_path = library.paths.filter(type='St').first()
         import_path = library.paths.filter(type='Im').first()
@@ -1455,31 +1465,40 @@ class CreateLibrary(graphene.Mutation):
         require_library_admin(
             user, onboarding=is_onboarding and not user.has_configured_image_analysis,
             message=CANNOT_CREATE_MESSAGE)
-        name = input.name.strip()
-        if not name:
-            raise GraphQLError('Library name cannot be blank!')
+        name = validate_library_name(input.name)
         if not input.path.strip():
             raise GraphQLError('Library path cannot be blank!')
-        path = input.path
         if input.backend_type == 'Lo':
-            path = validate_library_path(path)
+            path_fields = {
+                'backend_type': 'Lo', 'path': validate_library_path(input.path),
+                'url': None, 's3_access_key_id': None, 's3_secret_key': None}
+        else:
+            path_fields = {
+                'backend_type': 'S3', 'path': input.path, 'url': input.get('url'),
+                's3_access_key_id': input.s3_access_key_id,
+                's3_secret_key': input.s3_secret_key}
+        # Going back in the wizard edits the library it created instead of adding one
+        library_obj = None
+        setup_user = get_setup_user(info.context) if is_onboarding else None
+        if setup_user and setup_user.pk == user.pk:
+            library_obj = Library.objects.filter(
+                pk=info.context.session.get(SETUP_LIBRARY_KEY),
+                users__user=user, users__owner=True).first()
         with transaction.atomic():
-            library_obj = Library.objects.create(name=name)
-            if input.backend_type == 'Lo':
-                library_path_obj = LibraryPath.objects.create(
-                    library=library_obj, type="St",
-                    backend_type=input.backend_type, path=path)
+            if library_obj:
+                library_obj.name = name
+                library_obj.save()
             else:
-                library_path_obj = LibraryPath.objects.create(
-                    library=library_obj, backend_type="S3",
-                    type="St", path=input.path, url=input.get('url'),
-                    s3_access_key_id=input.s3_access_key_id,
-                    s3_secret_key=input.s3_secret_key)
+                library_obj = Library.objects.create(name=name)
+                LibraryUser.objects.create(
+                    library=library_obj, user=user, owner=True)
+            library_path_obj, _ = LibraryPath.objects.update_or_create(
+                library=library_obj, type='St', defaults=path_fields)
             if is_onboarding:
                 user.has_created_library = True
                 user.save(update_fields=['has_created_library'])
-            LibraryUser.objects.create(
-                library=library_obj, user=user, owner=True)
+        if setup_user and setup_user.pk == user.pk:
+            info.context.session[SETUP_LIBRARY_KEY] = str(library_obj.pk)
         return CreateLibrary(
             has_created_library=user.has_created_library, ok=True,
             user_id=user.id, library_id=library_obj.id,
@@ -1522,6 +1541,16 @@ class PhotoImporting(graphene.Mutation):
                 pk=input.library_path_id, library__users__user=user)
         except LibraryPath.DoesNotExist:
             raise GraphQLError('Library path not found')
+        # Going back in the wizard edits the setup library's import folder
+        setup_user = get_setup_user(info.context)
+        editing = bool(
+            setup_user and setup_user.pk == user.pk
+            and info.context.session.get(SETUP_LIBRARY_KEY) == str(input.library_id))
+        old_import_paths = LibraryPath.objects.filter(
+            library_id=input.library_id, type='Im',
+            library__users__user=user, library__users__owner=True) if editing else None
+        if not input.add_another_path and old_import_paths:
+            require_library_admin(user, onboarding=not user.has_configured_image_analysis)
         if input.add_another_path:
             require_library_admin(user, onboarding=not user.has_configured_image_analysis)
             import_path = validate_library_path(input.import_path)
@@ -1532,10 +1561,15 @@ class PhotoImporting(graphene.Mutation):
         library_path_obj.watch_for_changes = input.watch_for_changes
         library_path_obj.save()
         if input.add_another_path:
-            LibraryPath.objects.create(
-                library=library,
-                type="Im", backend_type="Lo",
-                path=import_path, delete_after_import=bool(input.delete_after_import))
+            fields = {
+                'backend_type': 'Lo', 'path': import_path,
+                'delete_after_import': bool(input.delete_after_import)}
+            if editing:
+                LibraryPath.objects.update_or_create(library=library, type='Im', defaults=fields)
+            else:
+                LibraryPath.objects.create(library=library, type='Im', **fields)
+        elif editing:
+            old_import_paths.delete()
         user.has_configured_importing = True
         user.save(update_fields=['has_configured_importing'])
         return PhotoImporting(

@@ -1162,3 +1162,230 @@ class TestCreateUserCommand:
         call_command('create_user', username=NEW_USERNAME, password='carolsmithson1')
         assert 'too similar to the username' in capsys.readouterr().out
         assert User.objects.get().check_password(GOOD_PASSWORD)
+
+
+# --- The first-run wizard ---
+
+WIZARD_SIGNUP = """
+    mutation Signup($username: String!, $password: String!, $password1: String!) {
+        createUser(username: $username, password: $password, password1: $password1) {
+            ok userId username
+        }
+    }
+"""
+
+
+def signup_input(username=NEW_USERNAME, password=GOOD_PASSWORD, confirm=None):
+    return {'username': username, 'password': password, 'password1': confirm or password}
+
+
+def library_input(user, name='Holidays', path='/data/photos'):
+    return {'input': {'name': name, 'backendType': 'Lo', 'path': path, 'userId': str(user.pk)}}
+
+
+class TestSetupWizard:
+    OTHER_PASSWORD = 'amber-meadow-bicycle'
+
+    def signed_up(self):
+        """A browser that has done the first step, and the account it made."""
+        client = ApiClient(user=AnonymousUser())
+        get_graphql_content(client.post_graphql(WIZARD_SIGNUP, signup_input()))
+        return client, User.objects.get()
+
+    def refused(self, client, query, variables):
+        return get_graphql_errors(client.post_graphql(query, variables))['errors'][0]['message']
+
+    def assert_unchanged(self, user):
+        user.refresh_from_db()
+        assert User.objects.get(pk=user.pk).username == NEW_USERNAME
+        assert user.check_password(GOOD_PASSWORD)
+
+    @pytest.mark.parametrize('username, message', [
+        ('', 'Username is required!'),
+        ('   ', 'Username is required!'),
+        ('x' * 151, 'Username is too long (maximum 150 characters)!'),
+    ])
+    def test_bad_username_is_refused(self, anonymous_client, username, message):
+        assert self.refused(anonymous_client, WIZARD_SIGNUP, signup_input(username)) == message
+        assert not User.objects.exists()
+
+    def test_username_is_stripped(self, anonymous_client):
+        content = get_graphql_content(anonymous_client.post_graphql(
+            WIZARD_SIGNUP, signup_input(f'  {NEW_USERNAME} ')))
+        assert content['data']['createUser']['username'] == NEW_USERNAME
+        assert User.objects.get().username == NEW_USERNAME
+
+    def test_resubmitting_edits_the_account(self, db):
+        client, user = self.signed_up()
+        elsewhere = get_refresh_token_model().objects.create(user=user)
+        content = get_graphql_content(client.post_graphql(
+            WIZARD_SIGNUP, signup_input(' renamed ', self.OTHER_PASSWORD)))
+        assert content['data']['createUser']['userId'] == str(user.pk)
+        user = User.objects.get()
+        assert user.username == 'renamed' and user.is_staff
+        assert user.check_password(self.OTHER_PASSWORD)
+        elsewhere.refresh_from_db()
+        assert elsewhere.revoked
+        # The wizard carries on with the same session
+        get_graphql_content(client.post_graphql(CREATE_LIBRARY, library_input(user)))
+
+    def test_resubmitting_the_same_name_is_allowed(self, db):
+        client, user = self.signed_up()
+        get_graphql_content(client.post_graphql(WIZARD_SIGNUP, signup_input()))
+        assert User.objects.get().pk == user.pk
+
+    @pytest.mark.parametrize('variables, message', [
+        (signup_input('  '), 'Username is required!'),
+        (signup_input('taken'), 'Username already exists!'),
+        (signup_input('renamed', OTHER_PASSWORD, 'something-else-entirely'), 'do not match'),
+        (signup_input('renamed', 'password1234'), 'too common'),
+        (signup_input('carolsmithson', 'carolsmithson1'), 'too similar'),
+    ])
+    def test_edit_follows_the_rules_for_new_accounts(self, db, variables, message):
+        client, user = self.signed_up()
+        UserFactory(username='taken')
+        assert message in self.refused(client, WIZARD_SIGNUP, variables)
+        self.assert_unchanged(user)
+
+    def test_anonymous_caller_cannot_edit(self, db):
+        _, user = self.signed_up()
+        message = self.refused(
+            ApiClient(user=AnonymousUser()), WIZARD_SIGNUP,
+            signup_input('renamed', self.OTHER_PASSWORD))
+        assert 'first-run' in message
+        self.assert_unchanged(user)
+
+    def test_access_token_cannot_edit(self, db):
+        _, user = self.signed_up()
+        assert 'first-run' in self.refused(
+            ApiClient(user=user), WIZARD_SIGNUP, signup_input('renamed', self.OTHER_PASSWORD))
+        self.assert_unchanged(user)
+
+    def test_session_not_started_by_setup_cannot_edit(self, db):
+        user = user_with_password(
+            GOOD_PASSWORD, username=NEW_USERNAME, has_configured_image_analysis=False)
+        client = ApiClient(user=AnonymousUser())
+        client.force_login(user, backend='django.contrib.auth.backends.ModelBackend')
+        assert 'first-run' in self.refused(
+            client, WIZARD_SIGNUP, signup_input('renamed', self.OTHER_PASSWORD))
+        self.assert_unchanged(user)
+
+    def test_finished_setup_cannot_be_edited(self, db):
+        client, user = self.signed_up()
+        user.has_configured_image_analysis = True
+        user.save()
+        assert 'first-run' in self.refused(
+            client, WIZARD_SIGNUP, signup_input('renamed', self.OTHER_PASSWORD))
+        self.assert_unchanged(user)
+
+    def test_session_from_before_a_password_change_cannot_edit(self, db):
+        client, user = self.signed_up()
+        user.set_password(self.OTHER_PASSWORD)
+        user.save()
+        assert 'first-run' in self.refused(client, WIZARD_SIGNUP, signup_input('renamed'))
+        assert User.objects.get().username == NEW_USERNAME
+
+    def test_edit_overtaken_by_a_password_change_is_refused(self, db, monkeypatch):
+        client, user = self.signed_up()
+
+        def change_then_validate(password, account=None):
+            User.objects.filter(pk=user.pk).update(password='newer-hash')
+
+        monkeypatch.setattr('photonix.accounts.schema.validate_new_password', change_then_validate)
+        assert self.refused(
+            client, WIZARD_SIGNUP, signup_input('renamed', self.OTHER_PASSWORD)) == 'Not logged in'
+        user = User.objects.get()
+        assert (user.username, user.password) == (NEW_USERNAME, 'newer-hash')
+
+    def test_demo_visitor_edits_only_their_own_account(self, db, monkeypatch):
+        monkeypatch.setattr('photonix.accounts.schema.demo_mode_enabled', lambda: True)
+        other = user_with_password(GOOD_PASSWORD, username='someone')
+        client = ApiClient(user=AnonymousUser())
+        get_graphql_content(client.post_graphql(WIZARD_SIGNUP, signup_input()))
+        get_graphql_content(client.post_graphql(WIZARD_SIGNUP, signup_input('renamed')))
+        assert sorted(User.objects.values_list('username', flat=True)) == ['renamed', 'someone']
+        assert 'already exists' in self.refused(client, WIZARD_SIGNUP, signup_input('someone'))
+        other.refresh_from_db()
+        assert other.check_password(GOOD_PASSWORD)
+
+    def test_resubmitting_edits_the_library(self, db):
+        client, user = self.signed_up()
+        first = get_graphql_content(client.post_graphql(CREATE_LIBRARY, library_input(user)))
+        second = get_graphql_content(client.post_graphql(
+            CREATE_LIBRARY, library_input(user, ' Family ', '/data/photos/family')))
+        assert first['data'] == second['data']
+        library = Library.objects.get()
+        assert library.name == 'Family'
+        assert library.paths.get().path == '/data/photos/family'
+        assert LibraryUser.objects.get().owner
+
+    def test_library_edit_keeps_the_folder_rules(self, db):
+        client, user = self.signed_up()
+        get_graphql_content(client.post_graphql(CREATE_LIBRARY, library_input(user)))
+        assert 'Folder must be' in self.refused(
+            client, CREATE_LIBRARY, library_input(user, 'Family', '/etc'))
+        assert Library.objects.get().name == 'Holidays'
+        assert LibraryPath.objects.get().path == '/data/photos'
+
+    def test_library_edit_needs_a_site_admin(self, db):
+        client, user = self.signed_up()
+        get_graphql_content(client.post_graphql(CREATE_LIBRARY, library_input(user)))
+        user.is_staff = False
+        user.save()
+        assert 'Only admins' in self.refused(client, CREATE_LIBRARY, library_input(user, 'Family'))
+        assert Library.objects.get().name == 'Holidays'
+
+    def test_setup_library_is_left_alone_by_others_and_afterwards(self, db):
+        client, user = self.signed_up()
+        get_graphql_content(client.post_graphql(CREATE_LIBRARY, library_input(user)))
+        library = Library.objects.get()
+        variables = library_input(user, 'Defaced', '/data/defaced')
+        self.refused(ApiClient(user=AnonymousUser()), CREATE_LIBRARY, variables)
+        self.refused(ApiClient(user=UserFactory(is_staff=True)), CREATE_LIBRARY, variables)
+        user.has_configured_image_analysis = True
+        user.save()
+        get_graphql_content(client.post_graphql(CREATE_LIBRARY, variables))
+        library.refresh_from_db()
+        assert library.name == 'Holidays'
+        assert library.paths.get().path == '/data/photos'
+
+    def import_step(self, client, user, path=None):
+        library = Library.objects.get()
+        get_graphql_content(client.post_graphql("""
+            mutation ($input: PhotoImportingInput!) {
+                PhotoImporting(input: $input) { ok }
+            }
+        """, {'input': {
+            'watchForChanges': True, 'addAnotherPath': bool(path), 'importPath': path or '',
+            'userId': str(user.pk), 'libraryId': str(library.pk),
+            'libraryPathId': str(library.paths.get(type='St').pk)}}))
+        return list(library.paths.filter(type='Im').values_list('path', flat=True))
+
+    def test_resubmitting_the_import_step_edits_the_import_folder(self, db):
+        client, user = self.signed_up()
+        get_graphql_content(client.post_graphql(CREATE_LIBRARY, library_input(user)))
+        assert self.import_step(client, user, '/data/first') == ['/data/first']
+        assert self.import_step(client, user, '/data/second') == ['/data/second']
+        assert self.import_step(client, user) == []
+
+    def test_only_the_setup_session_removes_import_folders(self, db):
+        client, user = self.signed_up()
+        get_graphql_content(client.post_graphql(CREATE_LIBRARY, library_input(user)))
+        self.import_step(client, user, '/data/first')
+        assert self.import_step(ApiClient(user=user), user) == ['/data/first']
+
+    @pytest.mark.parametrize('name, message', [
+        ('   ', 'Library name cannot be blank!'),
+        ('x' * 129, 'Library name is too long (maximum 128 characters)!'),
+    ])
+    def test_library_name_rules(self, owner_membership, owner_client, name, message):
+        library = owner_membership.library
+        user = owner_membership.user
+        user.is_staff = True
+        user.save()
+        for query, variables in (
+                (CREATE_LIBRARY, {'input': {'name': name, 'backendType': 'Lo', 'path': '/data/photos'}}),
+                (CREATE_LIBRARY, library_input(user, name)),
+                (UPDATE_LIBRARY, {'input': {'libraryId': str(library.id), 'name': name}})):
+            assert self.refused(owner_client, query, variables) == message
+        assert Library.objects.get().name == library.name

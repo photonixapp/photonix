@@ -18,7 +18,12 @@ export const Route = createFileRoute('/onboarding/step3')({
 })
 
 const step3Schema = z.object({
-  libraryName: z.string().min(3, 'Library name must be at least 3 characters'),
+  libraryName: z
+    .string()
+    .trim()
+    .min(1, 'Library name is required')
+    .min(3, 'Library name must be at least 3 characters')
+    .max(128, 'Library name is too long (maximum 128 characters)'),
   storageBackend: z.enum(['Lo', 'S3']),
   basePath: z.string().min(1, 'Base path is required'),
   s3Server: z.string(),
@@ -109,7 +114,11 @@ function Step3CreateLibrary() {
         }
 
         if (result.data?.createLibrary.hasCreatedLibrary) {
-          updateFormData(value)
+          updateFormData({
+            ...value,
+            libraryName: value.libraryName.trim(),
+            basePath: value.basePath.trim(),
+          })
           setLibraryIds(
             result.data.createLibrary.libraryId,
             result.data.createLibrary.libraryPathId

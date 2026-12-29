@@ -1,10 +1,8 @@
 export type StorageBackend = 'Lo' | 'S3'
 
 export interface OnboardingFormData {
-  // Step 1 - User
+  // Step 1 - User (the password is never stored)
   username: string
-  password: string
-  passwordConfirm: string
 
   // Step 3 - Library
   libraryName: string

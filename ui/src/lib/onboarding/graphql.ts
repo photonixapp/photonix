@@ -19,6 +19,7 @@ export const CREATE_USER = gql`
     createUser(username: $username, password: $password, password1: $password1) {
       hasSetPersonalInfo
       userId
+      username
     }
   }
 `
@@ -179,6 +180,7 @@ export interface CreateUserResponse {
   createUser: {
     hasSetPersonalInfo: boolean
     userId: string
+    username: string
   }
 }
 

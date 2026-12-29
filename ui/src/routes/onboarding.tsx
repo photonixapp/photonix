@@ -1,8 +1,26 @@
-import { createFileRoute, Outlet, useLocation } from '@tanstack/react-router'
+import { createFileRoute, Outlet, redirect, useLocation } from '@tanstack/react-router'
 import { OnboardingProgress } from '../components/onboarding'
-import { ONBOARDING_STEPS } from '../lib/onboarding'
+import { apolloClient } from '../lib/apollo-client'
+import {
+  ENVIRONMENT,
+  type EnvironmentResponse,
+  ONBOARDING_STEPS,
+} from '../lib/onboarding'
 
 export const Route = createFileRoute('/onboarding')({
+  beforeLoad: async ({ location }) => {
+    // Setup has just finished here; the page signs in and then leaves itself
+    if (location.pathname === '/onboarding/complete') return
+
+    const environment = await apolloClient
+      .query<EnvironmentResponse>({ query: ENVIRONMENT, fetchPolicy: 'no-cache' })
+      .then((result) => result.data?.environment)
+      .catch(() => undefined)
+    // Demo instances stay open: every visitor goes through the wizard
+    if (environment && !environment.demo && !environment.firstRun) {
+      throw redirect({ to: '/' })
+    }
+  },
   component: OnboardingLayout,
 })
 

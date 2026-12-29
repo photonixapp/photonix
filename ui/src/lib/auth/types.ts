@@ -8,6 +8,7 @@ export interface AuthContextValue {
   isAuthenticated: boolean
   login: (username: string, password: string) => Promise<LoginResult>
   logout: () => Promise<void>
+  signInWithTokens: (token: string, refreshToken: string) => void
   refreshUser: () => Promise<void>
 }
 

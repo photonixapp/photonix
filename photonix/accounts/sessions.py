@@ -1,10 +1,27 @@
-from django.contrib.auth import get_user_model
+from django.contrib.auth import get_user, get_user_model
 from django.db import transaction
 from django.utils import timezone
 from django.utils.translation import gettext as _
 import graphql_jwt
 from graphql_jwt.exceptions import JSONWebTokenError
 from graphql_jwt.refresh_token.utils import get_refresh_token_model
+
+
+# Mark the session of a browser in the first-run wizard: the account it created
+# and that account's library, which resubmitting a step edits.
+SETUP_USER_KEY = 'setup_user_id'
+SETUP_LIBRARY_KEY = 'setup_library_id'
+
+
+def get_setup_user(request):
+    """Return the account this browser created and is still setting up, or None.
+
+    Only the Django session counts, not an access token."""
+    user = get_user(request)
+    if (user.is_authenticated and user.is_active and not user.has_configured_image_analysis
+            and request.session.get(SETUP_USER_KEY) == str(user.pk)):
+        return user
+    return None
 
 
 def revoke_refresh_tokens(user) -> int:
