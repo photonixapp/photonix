@@ -12,6 +12,7 @@ interface ModalProps {
   title: string
   subtitle?: string
   onClose: () => void
+  onCloseAutoFocus?: (event: Event) => void
   children: ReactNode
   'data-testid'?: string
 }
@@ -35,6 +36,7 @@ export function Modal({
   title,
   subtitle,
   onClose,
+  onCloseAutoFocus,
   children,
   'data-testid': testId,
 }: ModalProps) {
@@ -47,6 +49,7 @@ export function Modal({
     >
       <DialogContent
         showCloseButton={false}
+        onCloseAutoFocus={onCloseAutoFocus}
         data-testid={testId}
         aria-label={title}
         {...(subtitle ? {} : { 'aria-describedby': undefined })}

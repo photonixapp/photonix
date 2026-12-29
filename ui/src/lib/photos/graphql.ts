@@ -4,6 +4,7 @@ import type {
   AllPhotosResponse,
   PhotoRatingResponse,
   SemanticSearchResponse,
+  TrashedPhotosResponse,
 } from './types'
 
 export const GET_PHOTOS: TypedDocumentNode<
@@ -22,6 +23,27 @@ export const GET_PHOTOS: TypedDocumentNode<
         node {
           id
           location
+          starRating
+          rotation
+        }
+      }
+    }
+  }
+`
+
+export const GET_TRASHED_PHOTOS: TypedDocumentNode<
+  TrashedPhotosResponse,
+  { libraryId: string; first: number; after?: string }
+> = gql`
+  query TrashedPhotos($libraryId: UUID!, $first: Int, $after: String) {
+    trashedPhotos(libraryId: $libraryId, first: $first, after: $after) {
+      pageInfo {
+        endCursor
+        hasNextPage
+      }
+      edges {
+        node {
+          id
           starRating
           rotation
         }

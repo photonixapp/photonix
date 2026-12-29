@@ -3,6 +3,8 @@ import { Link, useRouter } from '@tanstack/react-router'
 import { ArrowLeft, KeyRound, Library, Users } from 'lucide-react'
 import { useQuery } from '@apollo/client/react'
 import { GET_PROFILE } from '../../lib/auth/graphql'
+import { leaveSettings } from '../../lib/settings/origin'
+import { GET_APP_VERSION } from '../../lib/settings/graphql'
 
 interface SettingsShellProps {
   children: ReactNode
@@ -20,11 +22,12 @@ export function SettingsShell({ children }: SettingsShellProps) {
   const router = useRouter()
   const { data: profileData } = useQuery(GET_PROFILE)
   const isStaff = !!profileData?.profile?.isStaff
+  const { data: versionData } = useQuery(GET_APP_VERSION)
 
   // Always exits the settings area (in-section navigation has the sidebar;
   // the browser back button still walks history normally).
   const goBack = () => {
-    router.navigate({ to: '/' })
+    if (!leaveSettings(router.history)) router.navigate({ to: '/' })
   }
 
   const navItems = [
@@ -69,7 +72,23 @@ export function SettingsShell({ children }: SettingsShellProps) {
         </nav>
 
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-          <div className="mx-auto w-full max-w-2xl space-y-6 pb-12">{children}</div>
+          <div className="mx-auto w-full max-w-2xl space-y-6 pb-12">
+            {children}
+            <footer className="flex flex-wrap justify-between gap-2 text-xs text-neutral-500">
+              <span data-testid="app-version">
+                {versionData && `Photonix ${versionData.appVersion}`}
+              </span>
+              <a
+                href="https://photonix.org/docs/"
+                target="_blank"
+                rel="noreferrer"
+                className="underline hover:text-neutral-300"
+                data-testid="help-link"
+              >
+                Help and documentation
+              </a>
+            </footer>
+          </div>
         </main>
       </div>
     </div>

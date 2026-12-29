@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useMutation, useApolloClient } from '@apollo/client/react'
-import { useNavigate } from '@tanstack/react-router'
+import { useNavigate, useRouter } from '@tanstack/react-router'
 import { PhotoToolbar } from './PhotoToolbar'
 import { PhotoCarousel, useCarouselNavigation } from './PhotoCarousel'
 import { NavigationArrows } from './NavigationArrows'
@@ -12,7 +12,8 @@ import { useCurrentPhotoData } from './hooks/useCurrentPhotoData'
 import { useOptimalResolution } from './hooks/useOptimalResolution'
 import { usePhotoListStore } from '../../lib/photos/photo-list-store'
 import { UPDATE_PHOTO_RATING } from '../../lib/photos/graphql'
-import { SET_PHOTOS_DELETED } from '../../lib/photos/batch-graphql'
+import { deletePhotos } from '../../lib/photos/deletion'
+import { ConfirmDeleteDialog } from '../ui/ConfirmDeleteDialog'
 import { addToast } from '../../lib/ui/store'
 import type { PhotoDetail } from '../../lib/photos/detail-types'
 
@@ -22,6 +23,7 @@ interface PhotoDetailViewProps {
 
 export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
   const navigate = useNavigate()
+  const router = useRouter()
   const carouselRef = useRef<HTMLDivElement>(null)
   const resolution = useOptimalResolution()
 
@@ -76,32 +78,29 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     onRotationChange: handleRotationChange,
   })
 
-  const goToHome = useCallback(() => {
-    navigate({ to: '/' })
-  }, [navigate])
-
-  // Soft-delete the current photo, then return to the grid. The grid's Photos
-  // query is only refetchable once it's mounted again, so refetch after the
-  // navigation completes.
-  const [setPhotosDeleted] = useMutation(SET_PHOTOS_DELETED)
-  const client = useApolloClient()
-  const handleDelete = useCallback(async () => {
-    if (!window.confirm('Delete this photo?')) return
-    try {
-      const result = await setPhotosDeleted({
-        variables: { photoIds: currentPhoto.id },
-      })
-      if (result.data?.setPhotosDeleted.ok) {
-        addToast('Photo deleted', 'success')
-        await navigate({ to: '/' })
-        void client.refetchQueries({ include: ['Photos'] })
-      } else {
-        addToast("Couldn't delete photo")
-      }
-    } catch {
-      addToast("Couldn't delete photo")
+  // Back to the timeline, album or map the photo was opened from; a photo
+  // address opened directly closes to the timeline
+  const isClosing = useRef(false)
+  const close = useCallback(() => {
+    // Back is asynchronous: a second Escape must not go back twice
+    if (isClosing.current) return
+    isClosing.current = true
+    if (router.history.location.state.fromBrowse) {
+      router.history.back()
+    } else {
+      navigate({ to: '/' })
     }
-  }, [currentPhoto.id, setPhotosDeleted, navigate, client])
+  }, [navigate, router])
+
+  // Move the current photo to Trash, then return to the grid
+  const client = useApolloClient()
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const handleDelete = useCallback(async () => {
+    setConfirmingDelete(false)
+    if (!(await deletePhotos(client, [currentPhoto.id]))) return
+    // Let the message be drawn first: a long grid takes a while to mount
+    requestAnimationFrame(() => setTimeout(close))
+  }, [client, currentPhoto.id, close])
 
   const toggleInfo = useCallback(() => {
     setShowInfo((prev) => !prev)
@@ -151,17 +150,19 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
     setCurrentPhotoId(newPhotoId)
     // Update URL in browser history - the route component will detect this is a
     // carousel navigation and skip refetching
-    window.history.replaceState(null, '', `/photo/${newPhotoId}`)
-  }, [])
+    // The entry's state is kept, so that closing still goes back
+    router.history.replace(`/photo/${newPhotoId}`, router.history.location.state)
+  }, [router])
 
   // Keyboard shortcuts - use carousel scroll for prev/next
   useKeyboardShortcuts({
-    onEscape: goToHome,
+    onEscape: close,
     onPrev: scrollToPrev,
     onNext: scrollToNext,
     onTogglePeopleBoxes: togglePeopleBoxes,
     onToggleObjectBoxes: toggleObjectBoxes,
     onToggleInfo: toggleInfo,
+    enabled: !confirmingDelete,
   })
 
   return (
@@ -173,13 +174,13 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
       {/* Toolbar - z-50 to appear above sidebar (z-40) */}
       {showToolbar && (
         <PhotoToolbar
-          onBack={goToHome}
+          onBack={close}
           onRotateCW={rotateClockwise}
           onRotateCCW={rotateCounterClockwise}
           downloadUrl={photo.downloadUrl}
           showInfo={showInfo}
           onToggleInfo={toggleInfo}
-          onDelete={handleDelete}
+          onDelete={() => setConfirmingDelete(true)}
         />
       )}
 
@@ -226,6 +227,14 @@ export function PhotoDetailView({ photo }: PhotoDetailViewProps) {
         onTagsUpdated={refetchCurrentPhoto}
         resolution={resolution}
       />
+
+      {confirmingDelete && (
+        <ConfirmDeleteDialog
+          count={1}
+          onConfirm={handleDelete}
+          onClose={() => setConfirmingDelete(false)}
+        />
+      )}
     </div>
   )
 }

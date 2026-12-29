@@ -46,7 +46,13 @@ function MapPage() {
         >
           <MapView
             photos={photos}
-            onMarkerClick={(id) => navigate({ to: '/photo/$id', params: { id } })}
+            onMarkerClick={(id) =>
+              navigate({
+                to: '/photo/$id',
+                params: { id },
+                state: { fromBrowse: true },
+              })
+            }
           />
         </main>
       )}

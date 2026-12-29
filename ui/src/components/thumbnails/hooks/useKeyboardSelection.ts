@@ -20,7 +20,8 @@ export function useKeyboardSelection({
       if (e.key === 'Shift') {
         setShiftKeyPressed(true)
       }
-      if (e.key === 'Escape') {
+      // A dialog closed by Escape leaves the selection alone
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         onClearSelection()
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {

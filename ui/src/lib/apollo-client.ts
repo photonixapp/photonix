@@ -71,7 +71,12 @@ const retryLink = new RetryLink({
     max: 3,
     // Retry queries (e.g. to recover once the CSRF cookie is issued on the
     // first 403) but never replay mutations, which would repeat side effects.
-    retryIf: (error, operation) => !!error && !isMutation(operation),
+    // A request given up on stays that way: HttpLink ignores a signal that has
+    // already aborted, so a retry could hang with nothing to stop it
+    retryIf: (error, operation) =>
+      !!error &&
+      !isMutation(operation) &&
+      !operation.getContext().fetchOptions?.signal?.aborted,
   },
 })
 

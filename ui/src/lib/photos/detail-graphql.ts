@@ -33,6 +33,7 @@ export const GET_PHOTO: TypedDocumentNode<GetPhotoResponse, { id: string }> = gq
       driveMode
       shootingMode
       starRating
+      deleted
       camera {
         id
         make
@@ -133,10 +134,10 @@ export const EDIT_FACE_TAG: TypedDocumentNode<
 // Mutation to block/reject face tag
 export const BLOCK_FACE_TAG: TypedDocumentNode<
   BlockFaceTagResponse,
-  { photoTagId: string }
+  { photoTagId: string; blocked?: boolean }
 > = gql`
-  mutation BlockFaceTag($photoTagId: ID!) {
-    blockFaceTag(photoTagId: $photoTagId) {
+  mutation BlockFaceTag($photoTagId: ID!, $blocked: Boolean) {
+    blockFaceTag(photoTagId: $photoTagId, blocked: $blocked) {
       ok
     }
   }

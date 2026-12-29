@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { useMutation } from '@apollo/client/react'
+import { useMutation, useApolloClient } from '@apollo/client/react'
 import { Edit2, X, Check } from 'lucide-react'
 import {
   EDIT_FACE_TAG,
@@ -8,6 +8,7 @@ import {
 } from '../../lib/photos/detail-graphql'
 import { addToast } from '../../lib/ui/store'
 import type { PersonTag, ObjectTag } from '../../lib/photos/detail-types'
+import { tagDisplayName } from '../../lib/photos/tag-name'
 
 // Shared view state for synchronizing with PhotoViewer
 interface ViewState {
@@ -56,6 +57,8 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
       inputRef.current.select()
     }
   }, [isEditing])
+
+  const name = tagDisplayName(tag.tag.name)
 
   // Classifier outputs coordinates in visual (post-rotation) space, so use directly
   const { positionX, positionY, sizeX, sizeY } = tag
@@ -154,7 +157,7 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
         {!isEditing && !tag.deleted && (
           <div className="absolute top-0 left-0">
             <span className={`text-xs pt-10 pl-2 pr-2 pb-1 whitespace-nowrap ${labelBg}`}>
-              {tag.tag.name}
+              {name}
             </span>
           </div>
         )}
@@ -172,7 +175,7 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
             className="text-xs pt-1.5 pl-2 pr-2 pb-1 bg-yellow-400/50 text-gray-900 border-0 w-44 outline-none"
-            placeholder={tag.tag.name}
+            placeholder={name}
           />
           <button
             onClick={(e) => {
@@ -218,7 +221,7 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
             onClick={(e) => {
               e.stopPropagation()
               setIsEditing(true)
-              setEditValue(tag.tag.name)
+              setEditValue(name === tag.tag.name ? name : '')
             }}
             onMouseDown={(e) => e.stopPropagation()}
             className="p-1.5 bg-white rounded-full shadow-lg hover:bg-gray-100 transition-colors cursor-pointer"
@@ -339,6 +342,34 @@ export function BoundingBoxes({
     [editFaceTag, onRefetch]
   )
 
+  // Undo can be clicked after moving on to another photo, so it must reload
+  // whichever one is showing by then
+  const client = useApolloClient()
+  const latestRefetch = useRef(onRefetch)
+  useEffect(() => {
+    latestRefetch.current = onRefetch
+  }, [onRefetch])
+
+  const unblock = useCallback(
+    async (tagId: string) => {
+      try {
+        const result = await blockFaceTag({
+          variables: { photoTagId: tagId, blocked: false },
+        })
+        if (!result.data?.blockFaceTag?.ok) throw new Error('not restored')
+        client.cache.modify({
+          id: client.cache.identify({ __typename: 'PhotoTagType', id: tagId }),
+          fields: { deleted: () => false },
+        })
+        latestRefetch.current?.()
+      } catch (e) {
+        console.error('Failed to restore face tag:', e)
+        addToast("Couldn't restore face tag")
+      }
+    },
+    [blockFaceTag, client]
+  )
+
   const handleBlock = useCallback(
     async (tagId: string) => {
       try {
@@ -347,6 +378,10 @@ export function BoundingBoxes({
         })
         if (result.data?.blockFaceTag?.ok) {
           onRefetch?.()
+          addToast('Face tag rejected', 'success', {
+            label: 'Undo',
+            onClick: () => unblock(tagId),
+          })
         } else {
           addToast("Couldn't reject face tag")
         }
@@ -355,7 +390,7 @@ export function BoundingBoxes({
         addToast("Couldn't reject face tag")
       }
     },
-    [blockFaceTag, onRefetch]
+    [blockFaceTag, onRefetch, unblock]
   )
 
   const handleVerify = useCallback(

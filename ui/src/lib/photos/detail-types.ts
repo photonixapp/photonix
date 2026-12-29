@@ -101,6 +101,7 @@ export interface PhotoDetail {
   genericTags: GenericTag[]
   photoFile: PhotoFile[]
   baseFileId: string | null
+  deleted: boolean
 }
 
 // GraphQL response types

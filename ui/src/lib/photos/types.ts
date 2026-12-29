@@ -50,3 +50,12 @@ export interface SemanticSearchResult {
 export interface SemanticSearchResponse {
   semanticSearchPhotos: SemanticSearchResult[]
 }
+
+export interface TrashedPhotosResponse {
+  trashedPhotos: {
+    pageInfo: { endCursor: string | null; hasNextPage: boolean }
+    edges: {
+      node: { id: string; starRating: number; rotation: number }
+    }[]
+  }
+}

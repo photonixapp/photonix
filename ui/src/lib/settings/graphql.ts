@@ -384,3 +384,12 @@ export const UPDATE_WATCH_PHOTOS: TypedDocumentNode<
     }
   }
 `
+
+export const GET_APP_VERSION: TypedDocumentNode<
+  { appVersion: string },
+  Record<string, never>
+> = gql`
+  query AppVersion {
+    appVersion
+  }
+`

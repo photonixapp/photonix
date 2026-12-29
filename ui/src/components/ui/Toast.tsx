@@ -25,7 +25,7 @@ export function ToastStack() {
 
   return (
     <div
-      className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[100] flex flex-col gap-2 items-center pointer-events-none"
+      className="fixed bottom-20 max-md:top-20 max-md:bottom-auto left-1/2 -translate-x-1/2 w-max max-w-[calc(100vw-2rem)] z-[100] flex flex-col gap-2 items-center pointer-events-none"
       data-testid="toast-stack"
     >
       {toasts.map((toast) => {
@@ -45,6 +45,18 @@ export function ToastStack() {
           >
             <Icon className="w-4 h-4 shrink-0" />
             <span>{toast.message}</span>
+            {toast.action && (
+              <button
+                onClick={() => {
+                  removeToast(toast.id)
+                  toast.action?.onClick()
+                }}
+                className="rounded px-2 py-0.5 font-semibold underline underline-offset-2 hover:bg-white/20 cursor-pointer"
+                data-testid="toast-action"
+              >
+                {toast.action.label}
+              </button>
+            )}
             <button
               onClick={() => removeToast(toast.id)}
               className="p-0.5 rounded hover:bg-white/20 opacity-60 hover:opacity-100 cursor-pointer"

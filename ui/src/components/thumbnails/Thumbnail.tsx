@@ -10,9 +10,11 @@ interface ThumbnailProps {
   photo: ThumbnailPhoto
   isSelected: boolean
   isSelectable: boolean
-  onMouseDown: (e: React.MouseEvent) => void
-  onClick: () => void
-  onLongPress?: () => void
+  // Given the photo's id so that one function can serve every thumbnail, which
+  // lets an unchanged one skip rendering: a grid can hold thousands
+  onMouseDown: (id: string, e: React.MouseEvent) => void
+  onClick?: (id: string) => void
+  onLongPress?: (id: string) => void
 }
 
 const LONG_PRESS_MS = 500
@@ -20,7 +22,7 @@ const LONG_PRESS_MS = 500
 // jitter and small touch wobble don't defeat it.
 const LONG_PRESS_MOVE_TOLERANCE_PX = 10
 
-export const Thumbnail = memo(function Thumbnail({
+function ThumbnailView({
   photo,
   isSelected,
   isSelectable,
@@ -88,7 +90,7 @@ export const Thumbnail = memo(function Thumbnail({
     pressOrigin.current = { x: e.clientX, y: e.clientY }
     longPressTimer.current = setTimeout(() => {
       longPressed.current = true
-      onLongPress()
+      onLongPress(photo.id)
     }, LONG_PRESS_MS)
   }
 
@@ -105,7 +107,7 @@ export const Thumbnail = memo(function Thumbnail({
     // Swallow the compatibility mousedown that can follow a touch long-press —
     // it would re-toggle the selection the long press just made.
     if (longPressed.current) return
-    onMouseDown(e)
+    onMouseDown(photo.id, e)
   }
 
   const handleClickCapture = (e: React.MouseEvent) => {
@@ -126,7 +128,7 @@ export const Thumbnail = memo(function Thumbnail({
         isSelected ? 'bg-transparent' : ''
       }`}
       onMouseDown={handleMouseDown}
-      onClick={onClick}
+      onClick={() => onClick?.(photo.id)}
       onClickCapture={handleClickCapture}
       onPointerDown={handlePointerDown}
       onPointerUp={cancelLongPress}
@@ -180,4 +182,17 @@ export const Thumbnail = memo(function Thumbnail({
       </div>
     </li>
   )
-})
+}
+
+// The photo object is new whenever its list changes, so compare what it holds
+export const Thumbnail = memo(
+  ThumbnailView,
+  ({ photo: a, ...previous }, { photo: b, ...next }) =>
+    a.id === b.id &&
+    a.starRating === b.starRating &&
+    a.rotation === b.rotation &&
+    a.thumbnailUrl === b.thumbnailUrl &&
+    (Object.keys(next) as (keyof typeof next)[]).every(
+      (key) => previous[key] === next[key]
+    )
+)

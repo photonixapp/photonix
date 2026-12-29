@@ -8,6 +8,7 @@ from PIL import Image, ImageOps, ImageFile
 import numpy as np
 
 from django.conf import settings
+from django.utils import timezone
 from photonix.photos.models import Photo, PhotoFile, Task
 
 
@@ -41,7 +42,12 @@ def generate_thumbnails_for_photo(photo, task):
 
     if photo.thumbnailed_version < THUMBNAILER_VERSION:
         photo.thumbnailed_version = THUMBNAILER_VERSION
-        photo.save()
+        # Writes only what changed: saving the object loaded earlier would
+        # undo a delete or restore made meanwhile. updated_at orders the Trash,
+        # so it stays put for photos in there.
+        row = Photo.objects.filter(id=photo.id)
+        row.update(thumbnailed_version=THUMBNAILER_VERSION)
+        row.filter(deleted=False).update(updated_at=timezone.now())
 
     # Complete task for photo and add next task for classifying images if this hasn't happened previously
     if Task.objects.filter(type='classify_images', subject_id=photo.id).count() > 0:

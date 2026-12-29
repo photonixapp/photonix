@@ -84,12 +84,13 @@ export const ASSIGN_TAG_TO_PHOTOS: TypedDocumentNode<
 `
 
 export const REMOVE_PHOTOS_FROM_ALBUM: TypedDocumentNode<
-  { removePhotosFromAlbum: { ok: boolean } },
+  { removePhotosFromAlbum: { ok: boolean; albumEmpty: boolean } },
   { photoIds: string; albumId: string }
 > = gql`
   mutation RemovePhotosFromAlbum($photoIds: String!, $albumId: String!) {
     removePhotosFromAlbum(photoIds: $photoIds, albumId: $albumId) {
       ok
+      albumEmpty
     }
   }
 `

@@ -40,6 +40,13 @@ export const FILTER_TYPE_ICONS: Record<FilterType, LucideIcon> = {
   'Shooting Mode': Crosshair,
 }
 
+// Limits on what a search holds. The address carries it, and is only read back
+// within these, so the app must not exceed them either.
+export const MAX_FILTERS = 100
+export const MAX_TEXT = 2000
+// Long, as an exposure range lists every value in it
+export const MAX_FILTER_ID = 10_000
+
 // Keyboard key names (using modern key values)
 export const KEYS = {
   BACKSPACE: 'Backspace',

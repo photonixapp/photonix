@@ -1,5 +1,5 @@
 import { Link } from '@tanstack/react-router'
-import { Menu, Library, Settings, LogOut } from 'lucide-react'
+import { Menu, Library, Trash2, Settings, LogOut } from 'lucide-react'
 import Logo from '../../assets/logo.svg'
 import { useLayoutStore } from '../../lib/mobile-app'
 import { Notifications } from '../notifications/Notifications'
@@ -152,6 +152,13 @@ export function Header({
               )}
             </DropdownMenuItem>
           ))}
+
+          <DropdownMenuItem asChild className={MENU_ITEM_CLASS}>
+            <Link to="/trash" data-testid="trash-menu-item">
+              <Trash2 className="w-6 h-6 mr-2.5 text-white/90" />
+              <span className="text-sm">Trash</span>
+            </Link>
+          </DropdownMenuItem>
 
           {/* Settings (account management lives inside the settings area) */}
           <DropdownMenuItem asChild className={MENU_ITEM_CLASS}>

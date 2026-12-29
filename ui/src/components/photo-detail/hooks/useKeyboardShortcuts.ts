@@ -21,6 +21,9 @@ export function useKeyboardShortcuts({
 }: KeyboardShortcutsOptions) {
   const handleKeyDown = useCallback(
     (event: KeyboardEvent) => {
+      // A dialog handles its own Escape
+      if (event.defaultPrevented) return
+
       // Don't trigger shortcuts when typing in input fields
       const target = event.target as HTMLElement
       if (
