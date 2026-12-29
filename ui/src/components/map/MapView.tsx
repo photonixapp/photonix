@@ -3,7 +3,8 @@ import 'leaflet/dist/leaflet.css'
 import 'leaflet.markercluster/dist/MarkerCluster.css'
 import L from 'leaflet'
 import 'leaflet.markercluster'
-import { MapContainer, TileLayer, Marker, useMap, useMapEvents } from 'react-leaflet'
+import { MapContainer, Marker, useMap, useMapEvents } from 'react-leaflet'
+import { BaseLayer } from './BaseLayer'
 
 export interface MapMarkerPhoto {
   id: string
@@ -18,7 +19,9 @@ interface MapViewProps {
   // Mini-map mode: a single location marker (used in the photo detail sidebar).
   location?: [number, number]
   zoom?: number
-  hideAttribution?: boolean
+  // Smaller credit line without the Leaflet prefix (the tile provider requires
+  // attribution, so it can't be hidden altogether).
+  compactAttribution?: boolean
   className?: string
 }
 
@@ -135,7 +138,7 @@ export function MapView({
   onMarkerClick,
   location,
   zoom,
-  hideAttribution = false,
+  compactAttribution = false,
   className = '',
 }: MapViewProps) {
   const isMiniMap = !!location
@@ -152,14 +155,15 @@ export function MapView({
       zoom={zoom ?? (isMiniMap ? 6 : 2)}
       scrollWheelZoom={!isMiniMap}
       dragging={!isMiniMap}
-      attributionControl={!hideAttribution}
-      className={`isolate h-full w-full ${className}`}
+      // Without a tile layer to take it from, Leaflet has no maximum zoom and
+      // marker clustering fails.
+      maxZoom={18}
+      className={`isolate h-full w-full ${compactAttribution ? 'map-compact' : ''} ${className}`}
+      // Shows while the background loads, and instead of it without WebGL.
+      style={{ background: '#0c0c0c' }}
       data-testid="map-container"
     >
-      <TileLayer
-        url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-      />
+      <BaseLayer compactAttribution={compactAttribution} />
 
       {isMiniMap && location && <Marker position={location} icon={pinIcon} />}
 

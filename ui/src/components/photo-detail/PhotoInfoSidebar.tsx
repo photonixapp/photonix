@@ -293,7 +293,7 @@ export function PhotoInfoSidebar({
               <MapView
                 location={photo.location}
                 zoom={6}
-                hideAttribution
+                compactAttribution
               />
             </div>
           </Section>
