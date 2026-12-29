@@ -25,7 +25,7 @@ conventions:
   lint_command: "cd ui && npx eslint <files>"   # UI only; the Python code has no linter configured
   iterate_command: "docker compose -f docker/docker-compose.dev.yml run -e PYTHONDONTWRITEBYTECODE=1 --rm photonix python test.py <path>"
   test_command: "make test && (cd ui && npx tsc --noEmit)"
-  test_notes: "Backend tests need the dev stack running (make start). Playwright e2e (make e2e) needs the dev stack too and is run per milestone where the plan says so. Several Claude sessions share this working tree: stage only your own files."
+  test_notes: "Backend tests need the dev stack running (make start). Playwright e2e (make e2e) needs the dev stack too and is run per milestone where the plan says so. On the founder's laptop several sessions share the main working tree: stage only your own files. In an agent platform session run everything on the branch's env: env_up, then env_run docker compose exec -T photonix python test.py <path> for backend tests and env_run docker compose exec -T -w /srv/ui photonix npx tsc --noEmit for types. The env pod has no browser, so make e2e does not run there: check UI changes with the shared browser on the env's port 8888 preview (login demo / demo). ESLint config is not mounted in the container: run npm ci then npx eslint in ui/ of the worktree."
 
 agents:
   implement_model: sonnet
@@ -35,3 +35,24 @@ plans:
 
 deploy:
   released_by: founder
+
+# How agent platform sessions run the dev stack in the branch's env pod.
+env:
+  compose_files: [docker/docker-compose.dev.yml]
+  up: docker/env-up.sh
+  down: docker compose -f docker/docker-compose.dev.yml down
+  vars:
+    PHOTONIX_UID: 1000              # the pod user, who owns the synced files (mode 0600)
+    LOW_MEMORY: 1                   # one classifier process instead of one per type
+  services:
+    init: {}
+    postgres: {}
+    redis: {}
+    photonix:                       # run.sh migrates on every start; Vite picks up ui/src itself
+      restart: ['photonix/**', 'system/**']
+      rebuild: ['requirements.txt', 'ui/package*.json', 'docker/Dockerfile.dev', 'docker/pip.conf', 'docker/install_and_upload_python_packages.py']
+  sync_ignore:
+    - data/
+    - ui/playwright-report/
+    - ui/test-results/
+    - tests/photos/bench/

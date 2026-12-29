@@ -5,7 +5,7 @@ services:
       - ../data:/data
     command: >
       /bin/sh -c "mkdir -p /data/photos /data/raw-photos-processed /data/cache /data/models &&
-                  chown -R 2000:2000 /data/photos /data/raw-photos-processed /data/cache /data/models"
+                  chown -R ${PHOTONIX_UID:-2000}:${PHOTONIX_UID:-2000} /data/photos /data/raw-photos-processed /data/cache /data/models"
 
   postgres:
     user: "70:70"
@@ -29,13 +29,18 @@ services:
       - '127.0.0.1:6379:6379'
 
   photonix:
-    user: "2000:2000"
+    # Agent platform env pods set PHOTONIX_UID to the owner of the synced files,
+    # which only their owner can read there
+    user: "${PHOTONIX_UID:-2000}:${PHOTONIX_UID:-2000}"
     container_name: photonix
     # image: photonixapp/photonix:latest
     image: photonix-dev
     build:
       context: ..
       dockerfile: docker/Dockerfile.dev
+      args:
+        UID: ${PHOTONIX_UID:-2000}
+        GID: ${PHOTONIX_UID:-2000}
     ports:
       - '8888:80'
       - '8889:8000'
@@ -52,6 +57,10 @@ services:
       REDIS_HOST: redis
       ALLOWED_HOSTS: '*'
       LOG_LEVEL: DEBUG
+      LOW_MEMORY: ${LOW_MEMORY:-0}
+      # Preview hosts of an agent platform env; empty everywhere else
+      CSRF_TRUSTED_ORIGINS: ${ENV_PUBLIC_ORIGINS:-}
+      __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: ${ENV_PUBLIC_BASE:+.${ENV_PUBLIC_BASE}}
     volumes:
       - ../photonix:/srv/photonix
       - ../system:/srv/system
