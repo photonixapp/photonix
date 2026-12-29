@@ -160,6 +160,7 @@ print(f'{membership.owner if membership else None},{bool(invitation)}')
       await page.getByTestId('invite-link-url').textContent()
     )?.trim()
 
+    page.once('dialog', (dialog) => dialog.accept())
     await page
       .locator('[data-testid^="revoke-invite-"]')
       .first()

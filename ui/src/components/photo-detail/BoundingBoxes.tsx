@@ -8,6 +8,7 @@ import {
 } from '../../lib/photos/detail-graphql'
 import { addToast } from '../../lib/ui/store'
 import type { PersonTag, ObjectTag } from '../../lib/photos/detail-types'
+import { tagDisplayName } from '../../lib/photos/tag-name'
 
 // Shared view state for synchronizing with PhotoViewer
 interface ViewState {
@@ -56,6 +57,8 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
       inputRef.current.select()
     }
   }, [isEditing])
+
+  const name = tagDisplayName(tag.tag.name)
 
   // Classifier outputs coordinates in visual (post-rotation) space, so use directly
   const { positionX, positionY, sizeX, sizeY } = tag
@@ -154,7 +157,7 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
         {!isEditing && !tag.deleted && (
           <div className="absolute top-0 left-0">
             <span className={`text-xs pt-10 pl-2 pr-2 pb-1 whitespace-nowrap ${labelBg}`}>
-              {tag.tag.name}
+              {name}
             </span>
           </div>
         )}
@@ -172,7 +175,7 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
             className="text-xs pt-1.5 pl-2 pr-2 pb-1 bg-yellow-400/50 text-gray-900 border-0 w-44 outline-none"
-            placeholder={tag.tag.name}
+            placeholder={name}
           />
           <button
             onClick={(e) => {
@@ -218,7 +221,7 @@ function FaceBox({ tag, rotation, onEdit, onBlock, onVerify, viewState, imageWid
             onClick={(e) => {
               e.stopPropagation()
               setIsEditing(true)
-              setEditValue(tag.tag.name)
+              setEditValue(name === tag.tag.name ? name : '')
             }}
             onMouseDown={(e) => e.stopPropagation()}
             className="p-1.5 bg-white rounded-full shadow-lg hover:bg-gray-100 transition-colors cursor-pointer"

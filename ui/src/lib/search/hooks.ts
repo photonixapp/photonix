@@ -4,6 +4,7 @@ import { GET_ALL_FILTERS, type AllFiltersResponse } from './graphql'
 import type { AutocompleteOption, FilterType } from './types'
 import { useLibrariesStore } from '../libraries'
 import { useSearchStore } from './store'
+import { tagDisplayName } from '../photos/tag-name'
 
 /**
  * Debounce hook - better than setTimeout approach
@@ -31,7 +32,8 @@ function transformToOptions(data: AllFiltersResponse): AutocompleteOption[] {
     type: FilterType
   ) => {
     tags.forEach((tag) => {
-      options.push({ id: `tag:${tag.id}`, name: tag.name, type })
+      const name = type === 'People' ? tagDisplayName(tag.name) : tag.name
+      options.push({ id: `tag:${tag.id}`, name, type })
     })
   }
 

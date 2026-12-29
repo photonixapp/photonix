@@ -41,6 +41,9 @@ export function StarRating({
       e.stopPropagation()
       e.preventDefault()
       if (onRatingChange) {
+        // Drop the hover preview so the stars show the new rating at once
+        // (touch gets no mouseleave after a tap)
+        setHoveredRating(null)
         onRatingChange(rating === index ? 0 : index)
       }
     },
@@ -66,19 +69,41 @@ export function StarRating({
       }`}
       onMouseLeave={handleMouseLeave}
     >
-      {[1, 2, 3, 4, 5].map((i) => (
-        <Star
-          key={i}
-          className={`${starSize} ${
-            displayRating >= i
-              ? 'fill-white text-white'
-              : 'fill-transparent text-white/70'
-          }`}
-          onMouseEnter={() => handleMouseEnter(i)}
-          onMouseDown={(e) => handleClick(i, e)}
-          onClick={swallowClick}
-        />
-      ))}
+      {[1, 2, 3, 4, 5].map((i) => {
+        const star = (
+          <Star
+            key={i}
+            className={`${starSize} ${
+              displayRating >= i
+                ? 'fill-white text-white'
+                : 'fill-transparent text-white/70'
+            }`}
+          />
+        )
+        // Read-only stars must let presses reach the thumbnail underneath
+        // (disabled buttons would swallow them)
+        if (!onRatingChange) return star
+        return (
+          <button
+            key={i}
+            type="button"
+            className="flex cursor-pointer rounded-sm"
+            aria-label={`Rate ${i} star${i === 1 ? '' : 's'}`}
+            aria-pressed={rating === i}
+            // Thumbnails would otherwise add five tab stops per photo
+            tabIndex={alwaysShow ? 0 : -1}
+            onMouseEnter={() => handleMouseEnter(i)}
+            onMouseDown={(e) => handleClick(i, e)}
+            onClick={(e) => {
+              // detail is 0 when the click comes from Enter or Space
+              if (e.detail === 0) handleClick(i, e)
+              else swallowClick(e)
+            }}
+          >
+            {star}
+          </button>
+        )
+      })}
     </div>
   )
 }

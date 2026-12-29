@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect } from 'react'
 import { useMutation } from '@apollo/client/react'
 import { Eye, EyeOff, Edit2, ChevronDown, ChevronUp } from 'lucide-react'
 import { StarRating } from '../thumbnails/StarRating'
+import { tagDisplayName } from '../../lib/photos/tag-name'
 import { ImageHistogram } from './ImageHistogram'
 import { EditableTags } from './EditableTags'
 import { PhotoFileMetadata } from './PhotoFileMetadata'
@@ -176,7 +177,7 @@ export function PhotoInfoSidebar({
             )}
             {photo.exposure && (
               <li>
-                <span className="text-white/50">Exposure:</span> {photo.exposure}
+                <span className="text-white/50">Exposure:</span> {photo.exposure}s
               </li>
             )}
             {photo.isoSpeed && (
@@ -324,7 +325,7 @@ export function PhotoInfoSidebar({
             <ul className="space-y-1">
               {visiblePersonTags.map((pt, i) => (
                 <li key={i} className="flex items-center gap-2">
-                  <span>{pt.tag.name}</span>
+                  <span>{tagDisplayName(pt.tag.name)}</span>
                   {pt.verified && (
                     <span className="text-xs text-green-400">(verified)</span>
                   )}
