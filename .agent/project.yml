@@ -12,15 +12,6 @@ forge:
   reviewer: damianmoore
   base_branch: master
 
-statuses:                           # the Kanban board has five columns
-  draft: Backlog
-  parked: Backlog
-  ready: Ready
-  in_progress: "In progress"
-  in_review: "In review"
-  merged: Done
-  released: Done
-
 conventions:
   lint_command: "cd ui && npx eslint <files>"   # UI only; the Python code has no linter configured
   iterate_command: "docker compose -f docker/docker-compose.dev.yml run -e PYTHONDONTWRITEBYTECODE=1 --rm photonix python test.py <path>"
