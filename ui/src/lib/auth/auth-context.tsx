@@ -53,6 +53,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    // StrictMode runs this twice; only the run that wasn't cleaned up applies
+    let cancelled = false
+
     async function initAuth() {
       const existingRefreshToken = Cookies.get('refreshToken')
 
@@ -63,6 +66,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       setSessionActive(true)
       const result = await performTokenRefresh()
+      if (cancelled) return
 
       if (result && typeof result === 'object') {
         setUser(result)
@@ -75,6 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     initAuth()
     return () => {
+      cancelled = true
       cancelTokenRefresh()
       disableVisibilityRefresh()
     }

@@ -18,6 +18,7 @@ from graphql import GraphQLError
 from photonix.accounts.schema import UserType
 from photonix.photos.utils.library_paths import (
     CANNOT_CREATE_MESSAGE, require_library_admin, validate_library_path)
+from photonix.photos.utils.classification import CLASSIFIERS
 from photonix.photos.utils.tasks import count_remaining_task
 from photonix.web.utils import demo_user_locked
 from .models import Library, Camera, Lens, Photo, Tag, PhotoTag, LibraryInvitation, LibraryPath, LibraryUser, PhotoFile, Task
@@ -1464,17 +1465,23 @@ class CreateLibrary(graphene.Mutation):
         if input.backend_type == 'Lo':
             path = validate_library_path(path)
         with transaction.atomic():
-            library_obj = Library.objects.create(name=name)
+            # The onboarding wizard sets these in its own later steps; a library
+            # made in Settings starts with the same defaults
+            defaults = {} if is_onboarding else {
+                f'classification_{c}_enabled': True for c in CLASSIFIERS}
+            library_obj = Library.objects.create(name=name, **defaults)
             if input.backend_type == 'Lo':
                 library_path_obj = LibraryPath.objects.create(
                     library=library_obj, type="St",
-                    backend_type=input.backend_type, path=path)
+                    backend_type=input.backend_type, path=path,
+                    watch_for_changes=not is_onboarding)
             else:
                 library_path_obj = LibraryPath.objects.create(
                     library=library_obj, backend_type="S3",
                     type="St", path=input.path, url=input.get('url'),
                     s3_access_key_id=input.s3_access_key_id,
-                    s3_secret_key=input.s3_secret_key)
+                    s3_secret_key=input.s3_secret_key,
+                    watch_for_changes=not is_onboarding)
             if is_onboarding:
                 user.has_created_library = True
                 user.save(update_fields=['has_created_library'])
