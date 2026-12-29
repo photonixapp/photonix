@@ -265,6 +265,7 @@ GRAPHQL_JWT = {
     'JWT_LONG_RUNNING_REFRESH_TOKEN': True,
     'JWT_EXPIRATION_DELTA': timedelta(minutes=15),
     'JWT_REFRESH_EXPIRATION_DELTA': timedelta(days=365),
+    'JWT_GET_REFRESH_TOKEN_HANDLER': 'photonix.accounts.sessions.get_current_refresh_token',
     # Only transmit the auth cookies over HTTPS in production, and never send
     # them on cross-site requests.
     'JWT_COOKIE_SECURE': HTTPS,

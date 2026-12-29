@@ -18,7 +18,7 @@ from graphql_jwt.shortcuts import create_refresh_token, get_token
 import graphql_jwt
 from PIL import Image, ImageOps
 
-from photonix.accounts.sessions import ObtainJSONWebToken, lock_sign_in, revoke_refresh_tokens
+from photonix.accounts.sessions import ObtainJSONWebToken, Refresh, Revoke, lock_sign_in, revoke_refresh_tokens
 from photonix.photos.models import Library, LibraryInvitation, LibraryPath, LibraryUser
 from photonix.photos.utils.demo import is_dev_environment
 from photonix.web.utils import demo_mode_enabled, demo_user_locked
@@ -440,8 +440,8 @@ class CreateUserViaInvitation(graphene.Mutation):
 class Mutation(graphene.ObjectType):
     token_auth = ObtainJSONWebToken.Field()
     verify_token = graphql_jwt.Verify.Field()
-    refresh_token = graphql_jwt.Refresh.Field()
-    revoke_token = graphql_jwt.Revoke.Field()
+    refresh_token = Refresh.Field()
+    revoke_token = Revoke.Field()
     # Allow logout to clear the httpOnly JWT (access) and refresh-token cookies
     # that the browser cannot remove itself.
     delete_token_cookie = graphql_jwt.DeleteJSONWebTokenCookie.Field()

@@ -9,6 +9,7 @@ from asgiref.sync import async_to_sync
 from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import PBKDF2PasswordHasher
 from django.contrib.auth.models import AnonymousUser
+from django.utils import timezone
 from graphql_jwt.refresh_token.utils import get_refresh_token_model
 from graphql_jwt.shortcuts import create_refresh_token
 import pytest
@@ -19,6 +20,7 @@ from .utils import get_graphql_content
 from photonix.photos.models import Tag, PhotoTag, Library, LibraryPath, Photo
 from photonix.photos.utils.db import record_photo
 from photonix.accounts.models import User
+from photonix.accounts.sessions import revoke_refresh_tokens
 
 
 class TestGraphQL(unittest.TestCase):
@@ -476,6 +478,112 @@ class TestGraphQL(unittest.TestCase):
 
     def assert_refused(self, token):
         assert self.refresh(token)['errors'][0]['message'] == 'Invalid refresh token'
+
+    def later(self, **delta):
+        return mock.patch('django.utils.timezone.now', return_value=timezone.now() + datetime.timedelta(**delta))
+
+    def swap(self, token):
+        """Refresh and return the refresh token that comes back."""
+        response = self.refresh(token)
+        assert 'errors' not in response
+        return response['data']['refreshToken']['refreshToken']
+
+    def revoke(self, token):
+        """Log out as a separate device."""
+        response = ApiClient(user=AnonymousUser()).post_graphql("""
+            mutation Revoke($token: String!) { revokeToken(refreshToken: $token) { revoked } }
+        """, {'token': token})
+        assert 'errors' not in response.json()
+
+    def test_refresh_can_be_repeated_if_the_new_token_never_arrived(self):
+        """As when the page is reloaded before the browser stores the new token."""
+        token = create_refresh_token(self.defaults['user']).get_token()
+        new_token = self.swap(token)
+        assert new_token != token
+        count = get_refresh_token_model().objects.count()
+        with self.later(seconds=50):
+            assert self.swap(token) == new_token
+        assert get_refresh_token_model().objects.count() == count
+        self.assert_live(new_token)
+        # Repeating it doesn't extend the time allowed
+        with self.later(seconds=70):
+            self.assert_refused(token)
+
+    def test_repeated_refresh_follows_later_swaps(self):
+        first = create_refresh_token(self.defaults['user']).get_token()
+        third = self.swap(self.swap(first))
+        assert self.swap(first) == third
+        self.assert_live(third)
+
+    def test_logging_out_ends_every_token_of_the_session(self):
+        other_device = create_refresh_token(self.defaults['user']).get_token()
+        other_user = create_refresh_token(UserFactory()).get_token()
+        for logged_out_with in ('newest', 'older'):
+            with self.subTest(logged_out_with):
+                tokens = [create_refresh_token(self.defaults['user']).get_token()]
+                for _ in range(2):
+                    tokens.append(self.swap(tokens[-1]))
+                self.revoke(tokens[-1] if logged_out_with == 'newest' else tokens[0])
+                for token in tokens:
+                    self.assert_refused(token)
+                self.assert_live(other_device)
+                self.assert_live(other_user)
+
+    def test_change_password_also_ends_replaced_tokens(self):
+        token = create_refresh_token(self.defaults['user']).get_token()
+        new_token = self.swap(token)
+        assert self.change_password(self.defaults['password'])['ok'] is True
+        self.assert_refused(token)
+        self.assert_refused(new_token)
+
+    def test_deactivating_also_ends_replaced_tokens(self):
+        target = UserFactory()
+        token = create_refresh_token(target).get_token()
+        new_token = self.swap(token)
+        get_graphql_content(ApiClient(user=UserFactory(is_staff=True)).post_graphql("""
+            mutation Deactivate($userId: ID!) {
+                adminSetUserActive(userId: $userId, isActive: false) { ok }
+            }
+        """, {'userId': str(target.id)}))
+        self.assert_refused(token)
+        self.assert_refused(new_token)
+
+    def test_revoked_token_stays_refused_if_the_clock_steps_back(self):
+        token = create_refresh_token(self.defaults['user']).get_token()
+        revoke_refresh_tokens(self.defaults['user'])
+        with self.later(hours=-1):
+            self.assert_refused(token)
+
+    def test_expired_refresh_token_is_refused(self):
+        token = create_refresh_token(self.defaults['user']).get_token()
+        get_refresh_token_model().objects.filter(token=token).update(
+            created=timezone.now() - datetime.timedelta(days=366))
+        assert self.refresh(token)['errors'][0]['message'] == 'Refresh token is expired'
+
+    def test_refresh_sets_the_cookies(self):
+        client = ApiClient(user=AnonymousUser())
+        token = create_refresh_token(self.defaults['user']).get_token()
+        for _ in range(2):  # The second is a repeat within the grace period
+            data = client.post_graphql("""
+                mutation Refresh($token: String!) {
+                    refreshToken(refreshToken: $token) { token refreshToken }
+                }
+            """, {'token': token}).json()['data']['refreshToken']
+            assert client.cookies['JWT'].value == data['token']
+            assert client.cookies['JWT-refresh-token'].value == data['refreshToken']
+
+    def test_refresh_overtaken_by_a_password_change_is_refused(self):
+        user = self.defaults['user']
+        token = create_refresh_token(user).get_token()
+
+        def change_password_then_lock(pk):
+            other = User.objects.get(pk=user.pk)
+            other.set_password(self.NEW_PASSWORD)
+            other.save()
+            return User.objects.select_for_update().filter(pk=pk)
+
+        with mock.patch('photonix.accounts.sessions._locked_user', change_password_then_lock):
+            self.assert_refused(token)
 
     def test_change_password_ends_other_sessions(self):
         other_device = create_refresh_token(self.defaults['user']).get_token()
