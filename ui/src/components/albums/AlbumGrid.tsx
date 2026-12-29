@@ -2,6 +2,7 @@ import { useMemo } from 'react'
 import { useQuery } from '@apollo/client/react'
 import { Link } from '@tanstack/react-router'
 import { useLibrariesStore } from '../../lib/libraries'
+import { NoLibraryMessage } from '../NoLibraryMessage'
 import { GET_ALBUMS } from '../../lib/albums/graphql'
 
 export function AlbumGrid() {
@@ -24,7 +25,7 @@ export function AlbumGrid() {
   if (!activeLibraryId) {
     return (
       <main className="flex-grow overflow-auto p-10 pb-24 text-neutral-400">
-        Select a library to view albums.
+        <NoLibraryMessage />
       </main>
     )
   }

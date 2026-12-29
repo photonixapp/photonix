@@ -2,6 +2,7 @@ import { useMemo } from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQuery } from '@apollo/client/react'
 import { MapView, type MapMarkerPhoto } from '../../../components/map/MapView'
+import { NoLibraryMessage } from '../../../components/NoLibraryMessage'
 import { SearchBar } from '../../../components/search'
 import { GET_MAP_PHOTOS } from '../../../lib/map/graphql'
 import { useLibrariesStore } from '../../../lib/libraries'
@@ -37,7 +38,7 @@ function MapPage() {
       <SearchBar />
       {!activeLibraryId ? (
         <main className="flex-grow overflow-hidden p-10 text-neutral-400">
-          Select a library to view the map.
+          <NoLibraryMessage />
         </main>
       ) : (
         <main

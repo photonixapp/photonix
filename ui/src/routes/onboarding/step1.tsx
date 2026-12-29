@@ -18,7 +18,11 @@ export const Route = createFileRoute('/onboarding/step1')({
 
 const step1Schema = z
   .object({
-    username: z.string().min(1, 'Username is required'),
+    username: z
+      .string()
+      .trim()
+      .min(1, 'Username is required')
+      .max(150, 'Username is too long (maximum 150 characters)'),
     password: z
       .string()
       .min(
@@ -38,11 +42,16 @@ function Step1AdminUser() {
 
   const [createUser, { loading, error: mutationError }] = useMutation<CreateUserResponse>(CREATE_USER)
 
+  // Server messages about the username belong on its field
+  const usernameError = mutationError?.message.startsWith('Username')
+    ? mutationError.message
+    : undefined
+
   const form = useForm({
     defaultValues: {
       username: formData.username || '',
-      password: formData.password || '',
-      passwordConfirm: formData.passwordConfirm || '',
+      password: '',
+      passwordConfirm: '',
     },
     validators: {
       onSubmit: step1Schema,
@@ -58,7 +67,7 @@ function Step1AdminUser() {
         })
 
         if (result.data?.createUser.hasSetPersonalInfo) {
-          updateFormData(value)
+          updateFormData({ username: result.data.createUser.username })
           setUserId(result.data.createUser.userId)
           setCurrentStep(2)
           navigate({ to: '/onboarding/step2' })
@@ -90,7 +99,7 @@ function Step1AdminUser() {
               value={field.state.value}
               onChange={(e) => field.handleChange(e.target.value)}
               onBlur={field.handleBlur}
-              error={getErrorMessage(field.state.meta.errors)}
+              error={getErrorMessage(field.state.meta.errors) || usernameError}
               placeholder="admin"
               autoComplete="username"
               data-testid="username-input"
@@ -131,7 +140,7 @@ function Step1AdminUser() {
           )}
         </form.Field>
 
-        {mutationError && (
+        {mutationError && !usernameError && (
           <div className="rounded-md bg-red-900/50 p-3 text-sm text-red-300">
             {mutationError.message}
           </div>

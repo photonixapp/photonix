@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
 import { runDjangoCommand } from './test-utils'
 
 // Clean up any leftover test users from previous runs
@@ -8,7 +8,8 @@ from photonix.accounts.models import User
 from photonix.photos.models import Library, LibraryPath, LibraryUser
 
 # Clean up any test user and their data
-for username in ['onboardingadmin', 'admin']:
+# The blank one is what the blank-username test creates if it ever gets through
+for username in ['onboardingadmin', 'onboardingrenamed', 'onboardingenvadmin', 'admin', '   ']:
     try:
         user = User.objects.get(username=username)
         library_ids = list(LibraryUser.objects.filter(user=user).values_list('library_id', flat=True))
@@ -21,11 +22,27 @@ for username in ['onboardingadmin', 'admin']:
 `)
 }
 
+// Demo instances keep the wizard open to every visitor
+function isDemo() {
+  return runDjangoCommand(
+    "import os; print(os.environ.get('DEMO', '').lower() in ('1', 'true', 'yes'))"
+  ).includes('True')
+}
+
+async function createAccount(page: Page, username: string, password: string) {
+  await page.getByTestId('username-input').fill(username)
+  await page.getByTestId('password-input').fill(password)
+  await page.getByTestId('password-confirm-input').fill(password)
+  await page.getByTestId('submit-button').click()
+}
+
+async function expectSignedInOnPhotos(page: Page, username: string) {
+  await expect(page).toHaveURL('/', { timeout: 15000 })
+  await page.getByTestId('header-menu-button').click()
+  await expect(page.getByTestId('logged-in-user')).toContainText(username)
+}
+
 test.describe.serial('Onboarding Flow', () => {
-  test.beforeAll(async () => {
-    // Clean up any leftover test data
-    cleanupOnboardingTestUser()
-  })
 
   test.afterAll(async () => {
     // Clean up test data
@@ -33,11 +50,13 @@ test.describe.serial('Onboarding Flow', () => {
   })
 
   test.beforeEach(async ({ context }) => {
+    // Each test starts from an instance that has not been set up
+    cleanupOnboardingTestUser()
     // Clear all storage before each test
     await context.clearCookies()
   })
 
-  test('completes full onboarding flow with local storage', async ({ page }) => {
+  test('completes full onboarding flow with local storage', async ({ page, context }) => {
     // Navigate to onboarding step 1
     await page.goto('/onboarding/step1')
 
@@ -103,6 +122,16 @@ test.describe.serial('Onboarding Flow', () => {
     await expect(page.getByTestId('classificationEventEnabled-switch')).toBeChecked()
     await expect(page.getByTestId('classificationClipEnabled-switch')).toBeChecked()
 
+    // One failed token refresh must not cost the new admin their sign-in
+    let refreshAborted = false
+    await page.route('**/graphql', (route) => {
+      if (!refreshAborted && route.request().postData()?.includes('mutation RefreshToken')) {
+        refreshAborted = true
+        return route.abort()
+      }
+      return route.fallback()
+    })
+
     // Complete setup
     await page.getByTestId('submit-button').click()
 
@@ -112,6 +141,119 @@ test.describe.serial('Onboarding Flow', () => {
 
     // Wait for the "Redirecting..." indicator to appear
     await expect(page.getByText('Redirecting...')).toBeVisible({ timeout: 5000 })
+
+    // The new admin lands in the app signed in, and stays so
+    await expect.poll(() => refreshAborted, { timeout: 10000 }).toBe(true)
+    await expectSignedInOnPhotos(page, 'onboardingadmin')
+    // The stored refresh token has not been used up, so the sign-in lasts
+    const cookie = (await context.cookies()).find((c) => c.name === 'refreshToken')
+    expect(
+      runDjangoCommand(`
+from graphql_jwt.refresh_token.models import RefreshToken
+print(RefreshToken.objects.filter(token='${cookie?.value}', revoked__isnull=True).exists())
+`)
+    ).toContain('True')
+
+    // The setup pages are closed from now on
+    if (!isDemo()) {
+      await context.clearCookies()
+      for (const step of ['', '/step1', '/step3', '/step5']) {
+        await page.goto(`/onboarding${step}`)
+        await expect(page).toHaveURL(/\/login/)
+      }
+    }
+  })
+
+  test('an ADMIN_PASSWORD admin signs in and creates a library', async ({ page }) => {
+    // What system/run.sh does at startup when ADMIN_PASSWORD is set
+    runDjangoCommand(`
+import os
+from django.core.management import call_command
+os.environ.update(ADMIN_USERNAME='onboardingenvadmin', ADMIN_PASSWORD='testpassword123')
+call_command('create_admin_from_env')
+`)
+
+    await page.goto('/')
+    await expect(page).toHaveURL(/\/login/)
+    await page.getByTestId('username-input').fill('onboardingenvadmin')
+    await page.getByTestId('password-input').fill('testpassword123')
+    await page.getByTestId('login-button').click()
+
+    const noLibraries = page.getByTestId('no-libraries')
+    await expect(noLibraries).toContainText('No libraries yet.')
+    await noLibraries.getByRole('link', { name: 'Settings > Libraries' }).click()
+    await page.getByTestId('new-library-button').click()
+    await page.getByTestId('new-library-name-input').fill('Env Photos')
+    await page.getByTestId('new-library-save').click()
+    await expect(page).toHaveURL(/\/settings\/libraries\/.+/)
+
+    await page.getByTestId('settings-back-button').click()
+    await expect(page.getByTestId('thumbnails-grid')).toBeVisible()
+    await expect(noLibraries).not.toBeVisible()
+  })
+
+  test('refuses a blank username on its field', async ({ page }) => {
+    await page.goto('/onboarding/step1')
+    await createAccount(page, '   ', 'testpassword123')
+
+    await expect(page.getByText('Username is required')).toBeVisible()
+    await expect(page).toHaveURL('/onboarding/step1')
+  })
+
+  test('going back edits the account and library instead of adding more', async ({ page }) => {
+    const counts = () =>
+      runDjangoCommand(`
+from photonix.accounts.models import User
+from photonix.photos.models import Library
+users = User.objects.filter(username__startswith='onboarding')
+print(sorted(users.values_list('username', flat=True)), sorted(Library.objects.filter(users__user__in=users).values_list('name', 'paths__path')))
+`).trim()
+
+    await page.goto('/onboarding/step1')
+    await createAccount(page, ' onboardingadmin ', 'testpassword123')
+    await expect(page).toHaveURL('/onboarding/step2', { timeout: 10000 })
+
+    await page.getByTestId('back-button').click()
+    await expect(page.getByTestId('username-input')).toHaveValue('onboardingadmin')
+    await expect(page.getByTestId('password-input')).toHaveValue('')
+    expect(
+      await page.evaluate(() => localStorage.getItem('photonix-onboarding'))
+    ).not.toContain('testpassword123')
+    await createAccount(page, 'onboardingrenamed', 'another-password-456')
+    await expect(page).toHaveURL('/onboarding/step2', { timeout: 10000 })
+    await expect(page.getByText('onboardingrenamed')).toBeVisible()
+
+    await page.getByTestId('continue-button').click()
+    await page.getByTestId('library-name-input').fill('My Photos')
+    await page.getByTestId('submit-button').click()
+    await expect(page).toHaveURL('/onboarding/step4')
+
+    await page.getByTestId('back-button').click()
+    await expect(page.getByTestId('library-name-input')).toHaveValue('My Photos')
+    await expect(page.getByTestId('base-path-input')).toHaveValue('/data/photos')
+    await page.getByTestId('library-name-input').fill('Family Photos')
+    await page.getByTestId('submit-button').click()
+    await expect(page).toHaveURL('/onboarding/step4')
+
+    expect(counts()).toBe(
+      "['onboardingrenamed'] [('Family Photos', '/data/photos')]"
+    )
+
+    await page.getByTestId('submit-button').click()
+    await expect(page).toHaveURL('/onboarding/step5')
+    await page.getByTestId('submit-button').click()
+    await expectSignedInOnPhotos(page, 'onboardingrenamed')
+  })
+
+  test('refuses a library name that is too long', async ({ page }) => {
+    await page.goto('/onboarding/step3')
+
+    await page.getByTestId('library-name-input').fill('x'.repeat(129))
+    await page.getByTestId('submit-button').click()
+
+    await expect(
+      page.getByText('Library name is too long (maximum 128 characters)')
+    ).toBeVisible()
   })
 
   test('validates required fields on step 1', async ({ page }) => {
